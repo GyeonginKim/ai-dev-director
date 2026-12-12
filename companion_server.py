@@ -44,13 +44,14 @@ def token_file() -> Path:
 
 
 def companion_port(config: dict = None) -> int:
-    """companion.json port; AI_DEV_COMPANION_PORT overrides it so a second checkout can run beside the first."""
+    """companion.json port; on POSIX, AI_DEV_COMPANION_PORT overrides it so a second checkout can run beside the
+    first. Windows keeps companion.json only: start-companion.ps1 / stop-companion.ps1 know no other port."""
     if config is None:
         config = json.loads((ROOT / 'companion.json').read_text(encoding='utf-8'))
-    override = os.environ.get('AI_DEV_COMPANION_PORT', '').strip()
+    override = os.environ.get('AI_DEV_COMPANION_PORT', '').strip() if os.name == 'posix' else ''
     if override:
-        if not override.isdigit() or not 0 <= int(override) <= 65535:
-            raise SystemExit('AI_DEV_COMPANION_PORT must be a port number (0-65535): ' + override)
+        if not (override.isascii() and override.isdigit() and 1 <= int(override) <= 65535):
+            raise SystemExit('AI_DEV_COMPANION_PORT must be a port number (1-65535): ' + override)
         return int(override)
     return int(config.get('port', 8081))
 

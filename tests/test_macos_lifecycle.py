@@ -180,6 +180,7 @@ def test_launchers_run_the_lifecycle_from_the_repo_root_even_when_symlinked(tmp_
     assert out.stdout.strip() == f"cwd={REPO.resolve()} args=scripts/companion_lifecycle.py {action}"
 
 
+@posix_only
 def test_companion_port_env_override(monkeypatch):
     monkeypatch.delenv("AI_DEV_COMPANION_PORT", raising=False)
     assert companion_server.companion_port({"port": 9123}) == 9123
@@ -187,9 +188,16 @@ def test_companion_port_env_override(monkeypatch):
     monkeypatch.setenv("AI_DEV_COMPANION_PORT", "18081")
     assert companion_server.companion_port({"port": 9123}) == 18081
     assert companion_server.login_url().startswith("http://127.0.0.1:18081/?token=")
-    monkeypatch.setenv("AI_DEV_COMPANION_PORT", "http")
-    with pytest.raises(SystemExit, match="AI_DEV_COMPANION_PORT"):
-        companion_server.companion_port({})
+    for bad in ("http", "0", "65536", "\u00b2", "-1"):          # never a traceback, never port 0 in a login link
+        monkeypatch.setenv("AI_DEV_COMPANION_PORT", bad)
+        with pytest.raises(SystemExit, match="AI_DEV_COMPANION_PORT"):
+            companion_server.companion_port({})
+
+
+def test_companion_port_env_is_ignored_on_windows(monkeypatch):
+    monkeypatch.setenv("AI_DEV_COMPANION_PORT", "18081")
+    monkeypatch.setattr(companion_server.os, "name", "nt")
+    assert companion_server.companion_port({"port": 9123}) == 9123      # the .ps1 launchers only know companion.json
 
 
 @posix_only
@@ -200,7 +208,7 @@ def test_sigterm_closes_the_real_server_gracefully(tmp_path, monkeypatch):
     code = ("import companion_server as c, pathlib\n"
             f"c.token_file = lambda: pathlib.Path({str(token)!r})\n"
             "c.run()\n")
-    monkeypatch.setenv("AI_DEV_COMPANION_PORT", "0")
+    monkeypatch.setenv("AI_DEV_COMPANION_PORT", str(free_port()))
     child = subprocess.Popen([sys.executable, "-c", code], cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     try:
@@ -324,6 +332,27 @@ def test_finder_metadata_does_not_make_a_new_project_existing(tmp_path):
     assert _kind(repo) == PROJECT_TYPE_EXISTING
     (repo / "notes.txt").unlink()
     assert _kind(repo) == PROJECT_TYPE_GREENFIELD
+
+
+def test_real_files_that_only_share_a_metadata_name_stay_classified(tmp_path):
+    repo = _empty_repo(tmp_path)
+    (repo / ".Trashes").write_text("not a directory")            # a regular file, not Finder's folder
+    assert _kind(repo) == PROJECT_TYPE_EXISTING
+    (repo / ".Trashes").unlink()
+    nested = repo / "examples" / ".AppleDouble"
+    nested.mkdir(parents=True)
+    (nested / "app.py").write_text("print('real source')")      # no sibling examples/app.py: not AppleDouble
+    assessed = assess_project_type(str(repo), user_explicit_new_project=True)
+    assert assessed["project_type"] == PROJECT_TYPE_EXISTING
+    assert "examples/.AppleDouble/app.py" in assessed["meaningful_source_files"]
+    (repo / "examples" / "app.py").write_text("x = 1")           # now it is the header of a real sibling
+    (nested / "app.py").write_bytes(b"\0")
+    assessed = assess_project_type(str(repo), user_explicit_new_project=True)
+    assert "examples/.AppleDouble/app.py" not in assessed["meaningful_source_files"]
+    (repo / "docs").mkdir()
+    (repo / "docs" / ".Spotlight-V100").mkdir()                  # only a top-level volume folder is metadata
+    (repo / "docs" / ".Spotlight-V100" / "real.txt").write_text("x")
+    assert "docs/.Spotlight-V100/real.txt" in assess_project_type(str(repo), user_explicit_new_project=True)["other_files"]
 
 
 def test_appledouble_counts_only_next_to_its_real_file(tmp_path):

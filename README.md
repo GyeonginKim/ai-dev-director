@@ -112,7 +112,7 @@ claude auth status
 - 기동 오류는 `data/companion.err`(로그는 `data/companion.log`)에서 확인할 수 있고, 실패 메시지에도 마지막 줄이 함께 나옵니다.
   이전 실행의 기록은 `*.log.1`·`*.err.1`로 한 번 남습니다.
 - 같은 PC에서 다른 체크아웃이 이미 포트를 쓰고 있으면 시작을 거부하고 알려 줍니다(그 프로세스는 건드리지 않습니다).
-  이때는 `AI_DEV_COMPANION_PORT=18081 ./start-companion.sh` 처럼 시작할 때 지정하면 `companion.json` 의 포트 대신 그 포트를 씁니다(종료에는 필요 없습니다).
+  이때는 `AI_DEV_COMPANION_PORT=18081 ./start-companion.sh` 처럼 시작할 때 지정하면 `companion.json` 의 포트 대신 그 포트를 씁니다(종료에는 필요 없습니다). 1–65535 밖의 값은 오류로 거부하며, Windows(`.ps1`)에서는 이 변수를 쓰지 않고 `companion.json`만 따릅니다.
 - 종료는 기록된 PID가 이 체크아웃의 `companion_server.py`일 때만 보냅니다(`SIGTERM`, 10초 안에 안 끝나면 강제 종료).
   다른 프로그램이 같은 PID를 쓰고 있으면 건드리지 않고 기록만 지웁니다.
 - 폴더 선택 창은 macOS 시스템 대화상자(`osascript`)입니다. GUI 세션이 없는 SSH 등에서는 창을 열 수 없다는 오류를 돌려주며,
