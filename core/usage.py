@@ -8,6 +8,7 @@ estimate from the text size, flagged as such.
 """
 import contextvars
 import json
+import ntpath
 import os
 import re
 import sqlite3
@@ -34,7 +35,7 @@ def context() -> Dict[str, Any]:
 
 
 def provider_of(argv0: str) -> Optional[str]:
-    base = os.path.basename(str(argv0 or "")).lower()
+    base = ntpath.basename(str(argv0 or "")).lower()
     return PROVIDER_BY_CLI.get(base.split(".")[0])
 
 

@@ -428,6 +428,8 @@ def pick_alternative(pm, exclude: set, avoid: Optional[set] = None) -> Optional[
         usable = set(pm.usable_domains()) if pm is not None else set(DOMAIN_PREFERENCE)
     except Exception:
         usable = set(DOMAIN_PREFERENCE)
+    from core.provider_manager import ProviderManager
+    usable &= ProviderManager.enabled_domains()
     avoid = avoid or set()
     cands = [d for d in DOMAIN_PREFERENCE if d in usable and d not in exclude]
     cands.sort(key=lambda d: d in avoid)

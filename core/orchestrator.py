@@ -52,7 +52,7 @@ class Orchestrator:
     def _init_head(self, provider_override: Optional[str] = None) -> BaseHead:
         head_cfg = self.config.get("head", {})
         provider = (provider_override or head_cfg.get("provider", "openai")).lower()
-        model = head_cfg.get("model", "cli-default")
+        model = head_cfg.get("model") or "cli-default"
         executable = head_cfg.get("executable")
         timeout = self.timeouts.get("head", 300)
         no_progress_timeout = self.timeouts.get("no_progress", 180)
@@ -72,7 +72,7 @@ class Orchestrator:
 
     def _init_builder(self, provider_override: Optional[str] = None) -> AntigravityBuilder:
         b_cfg = self.config.get("builder", {})
-        model = b_cfg.get("model", "antigravity-cli")
+        model = b_cfg.get("model") or "antigravity-cli"
         executable = b_cfg.get("executable")
         approved = self.config.get("safety", {}).get("approved_commands")
         timeout = self.timeouts.get("builder", 600)
@@ -89,7 +89,7 @@ class Orchestrator:
     def _init_reviewer(self, provider_override: Optional[str] = None) -> Any:
         rev_cfg = self.config.get("reviewer", {})
         provider = (provider_override or rev_cfg.get("provider", "codex")).lower()
-        model = rev_cfg.get("model", "codex-cli")
+        model = rev_cfg.get("model") or "codex-cli"
         executable = rev_cfg.get("executable")
         timeout = self.timeouts.get("reviewer", 300)
         no_progress_timeout = self.timeouts.get("no_progress", 180)
@@ -900,7 +900,7 @@ class Orchestrator:
                 stop_summary = self._handle_provider_failure(rev_domain, cli_err, run_id, "REVIEWING", logger, provenance_records)
                 if stop_summary:
                     return review_result, stop_summary
-                if rev_domain == "OPENAI":
+                if rev_domain == "OPENAI" and "ANTHROPIC" in self.pm.enabled_domains():
                     logger.warning(f"[FAILOVER TRIGGERED] Primary Reviewer (Codex) failed ({cat.value}). Switching to backup Reviewer (Claude)...")
                     assigned = self.pm.resolve_roles(requested_head=getattr(self.head, "provider", "openai"), requested_builder="antigravity", requested_reviewer="claude")
                     if assigned["can_proceed"]:
@@ -956,7 +956,7 @@ class Orchestrator:
             if stop_summary:
                 return None, stop_summary
             head_prov = getattr(self.head, "provider", "openai").lower()
-            if head_prov in ("openai", "codex"):
+            if head_prov in ("openai", "codex") and "ANTHROPIC" in self.pm.enabled_domains():
                 logger.warning("[FAILOVER TRIGGERED] Primary HEAD decision failed. Switching to Claude HEAD...")
                 assigned = self.pm.resolve_roles(requested_head="claude", requested_builder="antigravity", requested_reviewer=getattr(self.reviewer, "provider", "claude"))
                 if assigned["can_proceed"]:
@@ -1501,7 +1501,7 @@ class Orchestrator:
                 if stop_summary:
                     return stop_summary
     
-                if head_prov.lower() in ("openai", "codex"):
+                if head_prov.lower() in ("openai", "codex") and "ANTHROPIC" in self.pm.enabled_domains():
                     logger.warning("[FAILOVER TRIGGERED] Primary HEAD failed. Switching to backup provider (Claude)...")
                     assigned = self.pm.resolve_roles(requested_head="claude", requested_builder="antigravity", requested_reviewer="claude")
                     if assigned["can_proceed"]:

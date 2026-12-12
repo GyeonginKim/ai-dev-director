@@ -282,7 +282,7 @@ def explain_reason(text: str) -> Dict[str, str]:
     return {"code": code, "title": title, "why": why, "raw": str(text or "")}
 
 
-def mode_sentence(mode: str, statuses: Dict[str, str]) -> str:
+def mode_sentence(mode: str, statuses: Dict[str, str], usable: int) -> str:
     """'일부 기능 제한 · Claude 백업 AI가 복구 중입니다. Codex와 Antigravity는 정상 사용 가능합니다.'"""
     names = {d: PROVIDER_LABEL[d][2] for d in PROVIDER_LABEL}
     ok = [names[d] for d in ("OPENAI", "GOOGLE", "ANTHROPIC") if statuses.get(d) == "HEALTHY"]
@@ -292,10 +292,9 @@ def mode_sentence(mode: str, statuses: Dict[str, str]) -> str:
         if st and st != "HEALTHY":
             bad.append(f"{names[d]}{' 백업 AI가' if d == 'ANTHROPIC' else '가'} {status_ko(st)}입니다.")
     if mode == "NORMAL":
-        return "3개 AI 모두 정상 사용 가능합니다."
-    usable = len(ok) + (1 if any("복구 중" in b for b in bad) and mode == "DEGRADED" and len(ok) < 2 else 0)
+        return f"{len(statuses)}개 AI 모두 정상 사용 가능합니다."
     tail = (" " + "와 ".join(ok) + ("는" if len(ok) == 1 else "는") + " 정상 사용 가능합니다.") if ok else ""
-    return " ".join(bad) + tail + (f" ({min(len(ok) + (0 if mode == 'STOP' else 1), 3) if mode == 'DEGRADED' else len(ok)}/3 AI 사용 가능)" if mode != "NORMAL" else "")
+    return " ".join(bad) + tail + f" ({usable}/{len(statuses)} AI 사용 가능)"
 
 
 def stage_sentence(state: str, roles: Dict[str, str], elapsed: str = "") -> str:

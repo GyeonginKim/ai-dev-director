@@ -457,11 +457,19 @@ class ProviderManager:
             return "MOCK"
         return "UNKNOWN"
 
+    @staticmethod
+    def enabled_domains() -> set:
+        from core.env_utils import antigravity_enabled, claude_enabled
+        return {"OPENAI"} | ({"ANTHROPIC"} if claude_enabled() else set()) | ({"GOOGLE"} if antigravity_enabled() else set())
+
     def available_trial_candidates(self, only: Optional[List[str]] = None) -> List[str]:
         """READ-ONLY: RECOVERING providers whose single recovery trial could be claimed right now
         (restricted to `only` when given). No DB write, no claim, no probe, no in-memory planning state."""
         cands = []
+        enabled = self.enabled_domains()
         for dom, st in list(self.status_map.items()):
+            if dom not in enabled:
+                continue
             if only is not None and dom not in [o.upper() for o in only]:
                 continue
             if st == ProviderStatus.RECOVERING and self.trial_available(dom):
@@ -475,7 +483,7 @@ class ProviderManager:
         self.trial_candidates = set(cands)
         return cands
 
-    def get_effective_mode_for_next_run(self, only: Optional[List[str]] = None) -> Dict[str, Any]:
+    def get_effective_mode_for_next_run(self, only: Optional[List[str]] = None, *, allow_single: bool = False) -> Dict[str, Any]:
         """READ-ONLY preview of the mode the next chat/run gate will compute, using exactly the execution
         policy (mark_trial_candidates + get_failover_mode) without marking, claiming or probing anything.
         `only` mirrors the caller: the chat path passes [HEAD domain]; a full run passes None (all).
@@ -483,7 +491,7 @@ class ProviderManager:
         self._sync_from_db()
         cands = self.available_trial_candidates(only)
         usable = self.usable_domains(candidates=set(cands))
-        mode, down = self._mode_for_usable(usable)
+        mode, down = self._mode_for_usable(usable, allow_single=allow_single)
         return {
             "mode": mode,
             "down": down,
@@ -497,7 +505,7 @@ class ProviderManager:
         One conditional UPDATE decides ownership: only the process whose UPDATE affected a row is the owner."""
         d = domain.upper()
         self._sync_from_db()
-        if self.status_map.get(d) != ProviderStatus.RECOVERING:
+        if d not in self.enabled_domains() or self.status_map.get(d) != ProviderStatus.RECOVERING:
             return False
         if d in self.active_trials:
             return True
@@ -531,9 +539,10 @@ class ProviderManager:
         """HEALTHY providers, plus RECOVERING providers that this run has claimed (active) or could still claim
         (candidates, planning only). `candidates` defaults to the planning state set by mark_trial_candidates()."""
         cands = self.trial_candidates if candidates is None else candidates
+        enabled = self.enabled_domains()
         return [dom for dom, st in self.status_map.items()
-                if st == ProviderStatus.HEALTHY
-                or (st == ProviderStatus.RECOVERING and (dom in self.active_trials or dom in cands))]
+                if dom in enabled and (st == ProviderStatus.HEALTHY
+                or (st == ProviderStatus.RECOVERING and (dom in self.active_trials or dom in cands)))]
 
     def _update_provider_info(self, domain: str, cli_name: str, version: str):
         try:
@@ -553,37 +562,38 @@ class ProviderManager:
         failure_statuses = (ProviderStatus.QUOTA_EXHAUSTED, ProviderStatus.AUTH_FAILED, ProviderStatus.UNAVAILABLE, ProviderStatus.TIMEOUT)
         self._sync_from_db()
 
-        self._probe_and_update("ANTHROPIC", "claude-code-cli", resolve_cli("claude"), force, failure_statuses)
-        from core.env_utils import antigravity_enabled
-        if antigravity_enabled():
-            self._probe_and_update("GOOGLE", "antigravity-cli", resolve_cli("agy"), force, failure_statuses)
-        else:   # opt-in only: see antigravity.enabled in config.yaml
-            self.set_status("GOOGLE", ProviderStatus.UNAVAILABLE, "disabled in config.yaml (antigravity.enabled: false)")
-            self._update_provider_info("GOOGLE", "UNKNOWN", "UNKNOWN")
+        enabled = self.enabled_domains()
+        for domain, cli, name, config_key in (
+            ("ANTHROPIC", "claude-code-cli", "claude", "claude"),
+            ("GOOGLE", "antigravity-cli", "agy", "antigravity"),
+        ):
+            if domain in enabled:
+                self._probe_and_update(domain, cli, resolve_cli(name), force, failure_statuses)
+            else:
+                self.set_status(domain, ProviderStatus.UNAVAILABLE, f"disabled in config.yaml ({config_key}.enabled: false)")
+                self._update_provider_info(domain, "UNKNOWN", "UNKNOWN")
         self._probe_and_update("OPENAI", "codex-cli", resolve_cli("codex"), force, failure_statuses)
 
         return self.status_map.copy()
 
-    def _mode_for_usable(self, usable_list: List[str]) -> Tuple[FailoverMode, List[str]]:
-        """The one mode rule: every enabled provider usable -> NORMAL, 2 -> DEGRADED, otherwise STOP.
-        With Antigravity switched off in config.yaml two providers are the full set."""
-        from core.env_utils import antigravity_enabled
-        full = 3 if antigravity_enabled() else 2
+    def _mode_for_usable(self, usable_list: List[str], *, allow_single: bool = False) -> Tuple[FailoverMode, List[str]]:
+        """At least two usable providers are needed by the legacy failover mode."""
+        enabled = self.enabled_domains()
         usable = set(usable_list)
-        healthy_providers = [domain for domain in self.status_map if domain in usable]
+        healthy_providers = enabled & usable
         down_providers = [
             f"{domain}({status.value})" for domain, status in self.status_map.items()
-            if domain not in usable
+            if domain in enabled and domain not in usable
         ]
-        if len(healthy_providers) >= full:
+        if len(healthy_providers) >= max(2, len(enabled)):
             return FailoverMode.NORMAL, down_providers
-        elif len(healthy_providers) == 2:
+        elif len(healthy_providers) >= (1 if allow_single else 2):
             return FailoverMode.DEGRADED, down_providers
         else:
             return FailoverMode.STOP, down_providers
 
-    def get_failover_mode(self) -> Tuple[FailoverMode, List[str]]:
-        return self._mode_for_usable(self.usable_domains())
+    def get_failover_mode(self, *, allow_single: bool = False) -> Tuple[FailoverMode, List[str]]:
+        return self._mode_for_usable(self.usable_domains(), allow_single=allow_single)
 
     def resolve_roles(
         self,
@@ -611,11 +621,13 @@ class ProviderManager:
             return assigned
 
         usable = set(self.usable_domains())
+        enabled = self.enabled_domains()
         openai_healthy = "OPENAI" in usable
         anthropic_healthy = "ANTHROPIC" in usable
         google_healthy = "GOOGLE" in usable
 
-        if strict:
+        if strict or ("ANTHROPIC" not in enabled and
+                      any(self.domain_for_provider(p) == "ANTHROPIC" for p in (requested_head, requested_builder, requested_reviewer))):
             from core.role_settings import ALIASES, DOMAINS
             missing = [DOMAINS[ALIASES[p.lower()]] for p in (requested_head, requested_builder, requested_reviewer)
                        if DOMAINS[ALIASES[p.lower()]] not in usable]
@@ -628,12 +640,12 @@ class ProviderManager:
             assigned["head_provider"] = "claude"
             assigned["reviewer_provider"] = "claude"
             assigned["reason"] = "OpenAI unavailable. Degraded mode active: Claude acting as Head and Reviewer."
-        elif not google_healthy:
+        elif not google_healthy and anthropic_healthy:
             # Google down -> Codex steps in as Builder, Claude as Reviewer
             assigned["builder_provider"] = "codex"
             assigned["reviewer_provider"] = "claude"
             assigned["reason"] = "Google unavailable. Degraded mode active: Codex acting as Builder."
-        elif not anthropic_healthy:
+        elif not anthropic_healthy and "ANTHROPIC" in enabled:
             # Anthropic down -> OpenAI handles Head & Reviewer
             assigned["head_provider"] = "openai"
             assigned["reviewer_provider"] = "codex"
@@ -659,7 +671,7 @@ class ProviderManager:
                     role_map[DOMAINS[ALIASES[assigned[role + '_provider'].lower()]]].append(role.upper())
                     
                 for prov, roles in role_map.items():
-                    role_str = ", ".join(roles) if roles else "BACKUP" if prov == "ANTHROPIC" else "NONE"
+                    role_str = ", ".join(roles) if roles else "BACKUP" if prov == "ANTHROPIC" and prov in enabled else "NONE"
                     cursor.execute("UPDATE provider_health SET current_role = ? WHERE provider = ?", (role_str, prov))
                 conn.commit()
         except Exception:

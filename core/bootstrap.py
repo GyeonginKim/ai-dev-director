@@ -27,8 +27,10 @@ def identity():
 def prepare_project(path):
     if not str(path).strip(): raise ValueError('프로젝트 경로가 필요합니다')
     root = Path(path).resolve()
-    if root == Path(root.anchor) or root == Path.home() or root == SOURCE_ROOT or SOURCE_ROOT in root.parents or root in SOURCE_ROOT.parents:
-        raise ValueError('프로젝트 루트로 사용할 수 없는 광범위/제어 경로입니다')
+    if root == SOURCE_ROOT or SOURCE_ROOT in root.parents:
+        raise ValueError('ai-dev-director와 그 안의 폴더는 작업 대상으로 선택할 수 없습니다. 별도의 프로젝트 폴더를 선택해 주세요.')
+    if root == Path(root.anchor) or root == Path.home() or root in SOURCE_ROOT.parents:
+        raise ValueError('상위 폴더 전체는 선택할 수 없습니다. 그 안에서 실제 프로젝트 폴더를 선택해 주세요.')
     root.mkdir(parents=True, exist_ok=True)
     if not (root / '.git').exists(): git(root, 'init')
     try: git(root, 'rev-parse', '--verify', 'HEAD')
@@ -106,6 +108,7 @@ def configure_runtime(config, project):
         for rel in ('.venv/Scripts/python.exe', '.venv/bin/python'):
             exe = Path(project) / rel
             if exe.is_file():
-                updated['verification']['test_command'] = [str(exe.resolve()), '-m', 'pytest', 'tests/']
+                # Resolving the executable symlink bypasses pyvenv.cfg on POSIX.
+                updated['verification']['test_command'] = [str(exe.absolute()), '-m', 'pytest', 'tests/']
                 break
     return updated

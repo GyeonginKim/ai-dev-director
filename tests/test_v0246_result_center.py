@@ -5,6 +5,7 @@ pending results. No merge, commit, push, stash or reset; every target path is ca
 import os
 import json
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -84,14 +85,14 @@ def test_d_open_worktree_canonical_only(rm, monkeypatch):
         run_id, orch = _pass_run(proj)
         calls = []
         monkeypatch.setattr("core.result_manager.subprocess.Popen", lambda argv, **k: calls.append(argv))
-        monkeypatch.setattr("core.result_manager.os.name", "nt")
+        opener = "explorer.exe" if os.name == "nt" else "open" if sys.platform == "darwin" else "xdg-open"
         assert rm.open_worktree(run_id)["status"] == "ok"
-        assert calls == [["explorer.exe", str(Path(orch.sm.get_run(run_id)["worktree_path"]).resolve())]]
-        # tampered worktree path outside .director_worktrees -> refused, explorer not called
+        assert calls == [[opener, str(Path(orch.sm.get_run(run_id)["worktree_path"]).resolve())]]
+        # A tampered path outside .director_worktrees must never reach the file manager.
         with orch.sm._get_conn() as c:
             c.execute("UPDATE runs SET worktree_path=? WHERE run_id=?", (str(Path(proj).resolve()), run_id)); c.commit()
         assert rm.open_worktree(run_id)["status"] == "refused" and len(calls) == 1
-        assert rm.open_project(run_id)["status"] == "ok" and calls[-1] == ["explorer.exe", str(Path(proj).resolve())]
+        assert rm.open_project(run_id)["status"] == "ok" and calls[-1] == [opener, str(Path(proj).resolve())]
 
 
 # ------------------------------------------------------------------ E/N: clean main + same HEAD -> apply, verify, no commit

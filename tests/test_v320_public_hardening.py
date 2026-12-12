@@ -71,6 +71,37 @@ def test_antigravity_is_never_discovered_when_switched_off(monkeypatch):
 
 
 # ------------------------------------------------------------------ Claude roles are read-only
+def test_disabled_claude_is_excluded_from_fallback_and_execution(monkeypatch):
+    import logging
+    from core.orchestrator import Orchestrator
+    from core.process_runner import ProcessTreeRunner
+    from core.provider_manager import FailoverMode, ProviderManager, ProviderStatus
+
+    monkeypatch.setattr(env_utils, "claude_enabled", lambda: False)
+    assert env_utils.resolve_cli("claude") is None
+    manager = ProviderManager()
+    manager.set_status("GOOGLE", ProviderStatus.QUOTA_EXHAUSTED, "weekly quota exhausted")
+    assert manager.usable_domains() == ["OPENAI"]
+    assert manager.get_failover_mode()[0] == FailoverMode.STOP
+    assert manager.get_failover_mode(allow_single=True)[0] == FailoverMode.DEGRADED
+    assert autopilot.pick_alternative(manager, exclude={"GOOGLE"}) == "openai"
+    assert autopilot.pick_alternative(manager, exclude={"OPENAI", "GOOGLE"}) is None
+    with pytest.raises(RuntimeError, match="Claude is disabled"):
+        ProcessTreeRunner.run(["/usr/local/bin/claude", "--print"])
+
+    orchestrator = Orchestrator(config={
+        "head": {"provider": "codex", "model": None},
+        "builder": {"mode": "proposal", "provider": "antigravity", "model": None},
+        "reviewer": {"provider": "codex", "model": None},
+    })
+    assert orchestrator.head.model == "cli-default"
+    assert orchestrator.builder.model == "antigravity-cli"
+    assert orchestrator.reviewer.model == "codex-cli"
+    assignment = orchestrator._autonomous_role_assignment("codex", "antigravity", "codex", "test",
+                                                          logging.getLogger(__name__))
+    assert assignment["can_proceed"] and assignment["builder_provider"] == "openai"
+
+
 def test_claude_roles_get_read_tools_only():
     from core.research_runner import TriadResearchRunner
     flags = env_utils.CLAUDE_READ_ONLY_FLAGS

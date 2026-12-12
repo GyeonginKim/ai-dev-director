@@ -74,6 +74,13 @@ def antigravity_enabled() -> bool:
     return bool((root_config().get("antigravity") or {}).get("enabled", True))
 
 
+def claude_enabled() -> bool:
+    """Whether Claude may be discovered or used as a primary or fallback CLI."""
+    if os.environ.get("DIRECTOR_TESTING") == "1":
+        return True
+    return bool((root_config().get("claude") or {}).get("enabled", True))
+
+
 _ERROR_HINTS = ("error", "limit", "quota", "not supported", "unauthorized", "denied", "expired", "failed", "unavailable")
 
 
@@ -98,7 +105,7 @@ def resolve_cli(name: str) -> Optional[str]:
     Discovers the official CLI executable from OS PATH or standard install locations.
     Returns the resolved absolute path or None.
     """
-    if name == "agy" and not antigravity_enabled():
+    if (name == "agy" and not antigravity_enabled()) or (name == "claude" and not claude_enabled()):
         return None
     # Desktop CLIs live in versioned directories that change after app updates.
     # Prefer native binaries over stale npm wrappers, without changing PATH globally.

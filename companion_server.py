@@ -1,6 +1,7 @@
 """Upgraded local console on 8081. Frozen 8080 is deliberately untouched."""
 import json
 import logging
+import os
 import re
 import secrets
 import subprocess
@@ -55,10 +56,17 @@ def pick_folder(initial: str = "", timeout: int = 300) -> dict:
     if not _PICK_LOCK.acquire(blocking=False):
         return {"error": "폴더 선택 창이 이미 열려 있습니다."}
     try:
-        out = subprocess.run([sys.executable, str(ROOT / "scripts" / "pick_folder.py"), initial or ""],
-                             capture_output=True, timeout=timeout)
+        initial = initial or ""
+        mac = sys.platform == "darwin"
+        if mac:
+            command = ["/usr/bin/osascript", str(ROOT / "scripts" / "pick_folder.applescript"), initial]
+        else:
+            command = [sys.executable, str(ROOT / "scripts" / "pick_folder.py"), initial]
+        out = subprocess.run(command, capture_output=True, timeout=timeout)
         if out.returncode != 0:
             return {"error": "폴더 선택 창을 열지 못했습니다."}
+        if mac:
+            return {"path": out.stdout.decode("utf-8").removesuffix("\n")}
         return {"path": str(json.loads(out.stdout.decode("ascii") or "{}").get("path", ""))}
     except subprocess.TimeoutExpired:
         return {"error": "폴더 선택 시간이 초과됐습니다."}
@@ -146,7 +154,9 @@ class CompanionHandler(d.DashboardHandler):
             return self._send_lock()
         if path == '/ops/roles':
             from core.role_settings import current
-            return self._send_json({'roles': current(d.load_config()), 'csrf': self.server.bridge_token if self.authorized() else None})
+            return self._send_json({'roles': current(d.load_config()),
+                                    'enabled_providers': sorted(d.ProviderManager.enabled_domains()),
+                                    'csrf': self.server.bridge_token if self.authorized() else None})
         if path in STATIC_FILES:
             name = STATIC_FILES[path]
             body = (ROOT / 'console' / name).read_bytes()
@@ -338,10 +348,16 @@ class CompanionHandler(d.DashboardHandler):
         return super().do_POST()
 
 
+class CompanionServer(d.DashboardServer):
+    # POSIX SO_REUSEADDR permits restart after a closed connection enters TIME_WAIT.
+    # Keep the inherited exclusive binding on Windows.
+    allow_reuse_address = os.name == 'posix'
+
+
 def run():
     config = json.loads((ROOT / 'companion.json').read_text(encoding='utf-8'))
     d._ensure_schema()
-    server = d.DashboardServer(('127.0.0.1', config.get('port', 8081)), CompanionHandler)
+    server = CompanionServer(('127.0.0.1', config.get('port', 8081)), CompanionHandler)
     server.bridge_token = token_file().read_text(encoding='utf-8').strip()
     server.bridge = SolomonBridge(d, config.get('allowed_projects', []))
     if (d.load_config().get('autonomy') or {}).get('resume_on_start'):

@@ -7,6 +7,8 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from core import usage
 from tests.test_v0238_dashboard_ux import env, server, _get_json  # noqa: F401
 from tests.test_v301_companion_http import http_server, request  # noqa: F401
@@ -119,6 +121,29 @@ def test_only_one_folder_dialog_at_a_time_and_cancel_is_an_empty_path(monkeypatc
         seen["argv"] = argv
         assert "error" in companion_server.pick_folder()                                   # a second dialog is refused
         return NS(returncode=0, stdout=b'{"path": ""}')
+    monkeypatch.setattr(companion_server.sys, "platform", "win32")
     monkeypatch.setattr(companion_server.subprocess, "run", fake_run)
     assert companion_server.pick_folder("E:/start") == {"path": ""}
     assert seen["argv"][1].endswith("pick_folder.py") and seen["argv"][2] == "E:/start"
+
+
+@pytest.mark.parametrize("output,expected", [
+    ("/Users/test/한글 프로젝트/\n", "/Users/test/한글 프로젝트/"),
+    ("\n", ""),
+])
+def test_macos_folder_picker_uses_native_dialog(monkeypatch, output, expected):
+    import companion_server
+    from types import SimpleNamespace
+
+    initial = "/Users/test/기존 프로젝트"
+
+    def fake_run(command, capture_output, timeout):
+        assert command == [
+            "/usr/bin/osascript", str(companion_server.ROOT / "scripts" / "pick_folder.applescript"), initial,
+        ]
+        assert capture_output and timeout == 300
+        return SimpleNamespace(returncode=0, stdout=output.encode("utf-8"))
+
+    monkeypatch.setattr(companion_server.sys, "platform", "darwin")
+    monkeypatch.setattr(companion_server.subprocess, "run", fake_run)
+    assert companion_server.pick_folder(initial) == {"path": expected}

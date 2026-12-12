@@ -52,17 +52,17 @@ frame.addEventListener('load',setup);if(frame.contentDocument?.readyState==='com
 async function setupRoles(){
  const domains={OPENAI:'openai',GOOGLE:'antigravity',ANTHROPIC:'claude'};
  const order=['head','builder','reviewer'],names={head:'HEAD · 작업 지휘',builder:'BUILDER · 코드 작성',reviewer:'REVIEWER · 검수'};
- let roles,csrf,saving=false;
+ let roles,csrf,saving=false,canSwap=true;
  const notice=el('p','역할 불러오는 중…','role-notice');notice.setAttribute('aria-live','polite');doc.getElementById('corestrip').after(notice);
  const buttons={};
- function paint(){for(const [domain,provider] of Object.entries(domains)){const role=order.find(r=>roles[r]===provider);buttons[domain].textContent='다음: '+names[role]+' ↻';buttons[domain].disabled=saving;buttons[domain].setAttribute('aria-label',domain+' 역할 변경. 현재 예약 '+names[role]);}}
+ function paint(){for(const [domain,provider] of Object.entries(domains)){const label=order.filter(r=>roles[r]===provider).map(r=>names[r]).join(' · ')||'미배정';buttons[domain].textContent='다음: '+label+(canSwap?' ↻':'');buttons[domain].disabled=saving||!canSwap;buttons[domain].setAttribute('aria-label',domain+' 현재 예약 '+label);}}
  for(const [domain,provider] of Object.entries(domains)){
   const button=el('button','역할 연결 중…','role-cycle');button.type='button';button.disabled=true;buttons[domain]=button;doc.getElementById('node-'+domain)?.append(button);
   button.onclick=async()=>{if(saving||!roles)return;saving=true;paint();const next={...roles},current=order.find(r=>roles[r]===provider),target=order[(order.indexOf(current)+1)%3];next[current]=roles[target];next[target]=provider;
    try{const response=await fetch('/ops/roles',{method:'POST',headers:{'Content-Type':'application/json','X-Solomon-Bridge':csrf},body:JSON.stringify(next)});const result=await response.json();if(!response.ok)throw Error(result.error||'저장 실패');roles=result.roles;notice.textContent=result.message;}
    catch(error){notice.textContent='역할 변경 실패 · '+error.message;}finally{saving=false;paint();}};
  }
- try{const response=await fetch('/ops/roles',{cache:'no-store'});if(!response.ok)throw Error('설정 조회 실패');const result=await response.json();roles=result.roles;csrf=result.csrf;paint();notice.textContent='버튼을 누르면 역할이 순환하고 상대 AI와 교환됩니다. 다음 대화/작업부터 적용 · 현재 실행과 TRIAD 연구 배정은 유지';}catch(error){notice.textContent=error.message;}
+ try{const response=await fetch('/ops/roles',{cache:'no-store'});if(!response.ok)throw Error('설정 조회 실패');const result=await response.json();roles=result.roles;csrf=result.csrf;canSwap=(result.enabled_providers||order).length===order.length;paint();notice.textContent=canSwap?'버튼을 누르면 역할이 순환하고 상대 AI와 교환됩니다. 다음 대화/작업부터 적용 · 현재 실행과 TRIAD 연구 배정은 유지':'두 공급자를 사용하는 역할 배정은 config.yaml에서 변경해 주세요.';}catch(error){notice.textContent=error.message;}
 }
 
 // ---------------------------------------------------------------- AI work visibility (missions, who works now, workload)
@@ -133,7 +133,7 @@ async function refreshActivity(){if(activityBusy||!doc||!doc.getElementById('ai-
  paintNow(a,focus);paintMission(focus);paintWork(a);paintLists(a);
  }catch(e){const now=doc.getElementById('ai-now');if(now)now.textContent='작업 현황 연결 중 · '+e.message;}finally{activityBusy=false;}}
 
-// ---------------------------------------------------------------- project folder: native Windows dialog instead of typing a path
+// ---------------------------------------------------------------- project folder: native dialog or manual entry
 async function chooseProjectFolder(){
  const roles=await fetch('/ops/roles',{cache:'no-store'}).then(r=>r.json());
  const picked=await fetch('/ops/pick-folder',{method:'POST',headers:{'X-Solomon-Bridge':roles.csrf}}).then(r=>r.json());
@@ -158,7 +158,7 @@ function setupFolderPicker(){
 function showVeil(title,detail){
  let veil=document.getElementById('shutdown-veil');
  if(!veil){veil=document.createElement('div');veil.id='shutdown-veil';document.body.append(veil);}
- veil.innerHTML='<div><strong></strong><p class="veil-detail"></p><p>다시 켜려면 솔로몬 집무실 상단의 <code>AI DEV 켜기</code> 버튼, 또는 <code>start-companion.ps1</code>을 실행하세요.</p></div>';
+ veil.innerHTML='<div><strong></strong><p class="veil-detail"></p><p>다시 켜려면 솔로몬 집무실에서 <code>AI DEV 켜기</code>를 누르거나 시작 스크립트를 실행하세요. Windows는 <code>start-companion.ps1</code>, macOS·Linux는 <code>./start-companion.sh</code>입니다.</p></div>';
  veil.querySelector('strong').textContent=title;veil.querySelector('.veil-detail').textContent=detail||'';
  document.body.classList.add('offline');
 }

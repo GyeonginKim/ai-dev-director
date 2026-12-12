@@ -2,6 +2,7 @@ import os
 import sys
 import shlex
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Dict, Any, Optional, Union, List
 from core.git_manager import GitManager
@@ -48,13 +49,18 @@ class Verifier:
                 if resolved:
                     argv[0] = resolved
 
-            res: ProcessResult = ProcessTreeRunner.run(
-                argv=argv,
-                cwd=cwd_str,
-                env=env,
-                timeout=timeout,
-                no_output_timeout=None
-            )
+            # Python's timestamp-based cache can reuse stale code after a same-size edit
+            # within the same second. Give each verification a fresh cache location.
+            with tempfile.TemporaryDirectory(prefix="director-verify-") as cache:
+                env["PYTHONPYCACHEPREFIX"] = cache
+                env["PYTHONDONTWRITEBYTECODE"] = "1"
+                res: ProcessResult = ProcessTreeRunner.run(
+                    argv=argv,
+                    cwd=cwd_str,
+                    env=env,
+                    timeout=timeout,
+                    no_output_timeout=None
+                )
 
             if res.timed_out:
                 return {

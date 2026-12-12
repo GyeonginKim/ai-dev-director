@@ -43,9 +43,9 @@ def referenced_documents(order, roots=None):
     (2026-11-20, public review: any absolute .md/.txt/.docx named in an ORDER was read and sent to the provider)."""
     text = '\n'.join([order.goal, order.context or '', *order.acceptance_criteria])
     paths = list(getattr(order, 'reference_paths', []))
-    # A drive letter that starts a token (not the 'p' of 'http://', not a URL scheme '://') begins a document path.
-    # A path never contains = * ? ' ( ): a sentence such as "E:\proj = a game ... see notes.md" is prose, not one path.
-    paths += re.findall(r'(?<![A-Za-z0-9])[A-Za-z]:[/\\](?![/\\])[^\r\n"<>|`=*?\x27()]*?\.(?:docx|md|txt)(?=[\s"\x27`)\],;:]|$)', text, re.I)
+    # Match absolute document paths at token boundaries so a URL's path is ignored.
+    paths += re.findall(r'(?:(?<![A-Za-z0-9])[A-Za-z]:[/\\](?![/\\])|(?<![^\s"\x27\x60(])/(?!/))'
+                        r'[^\r\n"<>|\x60=*?\x27():]*?\.(?:docx|md|txt)(?=[\s"\x27\x60)\],;:]|$)', text, re.I)
     documents = {}
     for value in dict.fromkeys(paths):
         path = Path(value)

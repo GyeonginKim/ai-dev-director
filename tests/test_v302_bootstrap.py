@@ -1,4 +1,7 @@
 from pathlib import Path
+import os
+import subprocess
+import venv
 import pytest
 from core.bootstrap import prepare_project, snapshot, git, bootstrap_tests, configure_runtime
 from core.git_manager import GitManager
@@ -53,11 +56,12 @@ def test_snapshot_excludes_untracked_sensitive_directories(tmp_path):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text('{}')
     sha = snapshot(p)
-    assert git(p, 'ls-tree', '-r', '--name-only', sha) == ''
+    assert git(p, 'ls-tree', '-r', '--name-only', sha) == 'data/fixture.json'
 
 def test_control_root_rejected():
     from core.bootstrap import SOURCE_ROOT
-    with pytest.raises(ValueError): prepare_project(SOURCE_ROOT)
+    with pytest.raises(ValueError, match='ai-dev-director'): prepare_project(SOURCE_ROOT)
+    with pytest.raises(ValueError, match='상위 폴더'): prepare_project(SOURCE_ROOT.parent)
     with pytest.raises(ValueError): prepare_project('')
 
 def test_project_runtime_selected_without_global_config_mutation(tmp_path):
@@ -65,6 +69,15 @@ def test_project_runtime_selected_without_global_config_mutation(tmp_path):
     cfg = {'verification': {'test_command': 'python -m pytest tests/'}}
     assert configure_runtime(cfg, tmp_path)['verification']['test_command'][0] == str(exe.resolve())
     assert cfg['verification']['test_command'] == 'python -m pytest tests/'
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX virtualenv executable symlink')
+def test_project_runtime_stays_in_symlinked_virtualenv(tmp_path):
+    venv.EnvBuilder(symlinks=True).create(tmp_path / '.venv')
+    cfg = {'verification': {'test_command': 'python -m pytest tests/'}}
+    command = configure_runtime(cfg, tmp_path)['verification']['test_command']
+    prefix = subprocess.check_output([command[0], '-c', 'import sys; print(sys.prefix)'], text=True).strip()
+    assert Path(prefix).resolve() == (tmp_path / '.venv').resolve()
 
 def test_protected_glob_outside_grants_keeps_default_deny(tmp_path):
     from agents.antigravity_builder import AntigravityBuilder

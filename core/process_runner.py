@@ -1,3 +1,4 @@
+import ntpath
 import os
 import sys
 import time
@@ -129,6 +130,9 @@ class ProcessTreeRunner:
     ) -> ProcessResult:
         """Every AI CLI call is written to the work ledger (core.usage) around the real execution; ledger problems
         never affect the call itself."""
+        from core.env_utils import claude_enabled
+        if argv and ntpath.basename(str(argv[0])).lower().split(".")[0] == "claude" and not claude_enabled():
+            raise RuntimeError("Claude is disabled in config.yaml (claude.enabled: false)")
         row_id = None
         try:
             from core import cli_prefs
@@ -189,7 +193,7 @@ class ProcessTreeRunner:
         # test explicitly opted in (integration_cli marker sets DIRECTOR_ALLOW_REAL_CLI=1). This prevents mock tests
         # from consuming real quota or hanging for the full CLI timeout.
         if os.environ.get("DIRECTOR_TESTING") == "1" and os.environ.get("DIRECTOR_ALLOW_REAL_CLI") != "1":
-            base = os.path.basename(str(argv[0])).lower() if argv else ""
+            base = ntpath.basename(str(argv[0])).lower() if argv else ""
             if base in REAL_CLI_BASENAMES:
                 cls.blocked_real_cli_calls.append(list(argv))
                 raise RealCliCallDuringUnitTest(

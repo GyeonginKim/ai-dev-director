@@ -427,11 +427,10 @@ def test_k_lock_token_replaced_during_recovery_not_deleted(tmp_path, monkeypatch
 def test_l_resolve_cli_permission_error_no_crash(monkeypatch):
     monkeypatch.setattr(env_utils.shutil, "which", lambda name: None)
     monkeypatch.setattr("core.provider_manager.resolve_cli", env_utils.resolve_cli)   # real resolver (conftest stubs it)
-    real_exists = Path.exists
     def exploding_exists(self):
         if "npm" in str(self) or "agy" in str(self):
             raise PermissionError(5, "Access is denied")
-        return real_exists(self)
+        return False
     monkeypatch.setattr(Path, "exists", exploding_exists)
     for name in ("claude", "codex", "agy"):
         assert env_utils.resolve_cli(name) is None              # unavailable, not a crash

@@ -44,18 +44,22 @@ async function getJSON(url){const r=await fetch(url,{cache:'no-store'});if(!r.ok
 
 // ------------------------------------------------------------------ model
 const CLI={claude:'ANTHROPIC',antigravity:'GOOGLE',openai:'OPENAI'},CLI_OF={ANTHROPIC:'claude',GOOGLE:'antigravity',OPENAI:'openai'};
-let roleSettings=null,roleToken=null;                 // what the NEXT task will use (data/role_settings.json via /ops/roles)
-async function pollRoles(){try{const r=await getJSON('/ops/roles');roleSettings=r.roles;roleToken=r.csrf;repaint();}catch(e){/* keep the last known roles */}}
+let roleSettings=null,roleToken=null,enabledProviders=null;
+async function pollRoles(){try{const r=await getJSON('/ops/roles');roleSettings=r.roles;roleToken=r.csrf;enabledProviders=r.enabled_providers;repaint();}catch(e){/* keep the last known roles */}}
 function assignment(){
-  if(roleSettings&&!isLiveNow())return {HEAD:CLI[roleSettings.head],BUILDER:CLI[roleSettings.builder],REVIEWER:CLI[roleSettings.reviewer]};
-  const a={...DEFAULT_ASSIGN},prov=(status&&status.providers)||{};
-  for(const [p,info] of Object.entries(prov))if(info&&ROLES.includes(info.role)&&AI[p])a[info.role]=p;
+  const a=roleSettings?{HEAD:CLI[roleSettings.head],BUILDER:CLI[roleSettings.builder],REVIEWER:CLI[roleSettings.reviewer]}:{...DEFAULT_ASSIGN};
+  if(!isLiveNow())return a;
+  for(const [p,info] of Object.entries((status&&status.providers)||{})){
+    if(!AI[p]||(enabledProviders&&!enabledProviders.includes(p)))continue;
+    for(const role of String(info.role||'').split(/,\s*/))if(ROLES.includes(role))a[role]=p;
+  }
   return a;
 }
 function isLiveNow(){const a=activity||{};return (a.working_now||[]).length>0||(a.missions||[]).some(m=>m.live);}
 function openRoleMenu(label){
   const menu=$('role-menu'),slot=Number(label.dataset.slot),role=ROLES[slot];
   if(!roleSettings||replay){return;}
+  if(enabledProviders&&enabledProviders.length<ROLES.length){notice('두 공급자를 사용하는 역할 배정은 config.yaml에서 변경해 주세요.');return;}
   if(!menu.hidden&&menu.dataset.slot===String(slot)){menu.hidden=true;return;}
   menu.dataset.slot=String(slot);menu.replaceChildren(el('p',ROLE_KO[role]+' 를 맡을 AI'+(isLiveNow()?' · 진행 중인 작업은 그대로, 다음 작업부터 적용':'')));
   const key=role.toLowerCase();
@@ -353,7 +357,8 @@ async function send(text){
   }catch(e){notice('전송 실패 · '+e.message);}
   finally{sending=false;btn.disabled=false;btn.textContent='보내기';pollChat();pollActivity();}
 }
-function notice(text){const s=$('shell-error');s.hidden=false;s.textContent=text;setTimeout(()=>{s.hidden=true;},5000);}
+let noticeTimer;
+function notice(text,duration=5000){const s=$('shell-error');clearTimeout(noticeTimer);s.hidden=false;s.textContent=text;if(duration)noticeTimer=setTimeout(()=>{s.hidden=true;},duration);}
 function grow(){const t=$('chat-text');t.style.height='48px';t.style.height=Math.min(160,Math.max(48,t.scrollHeight+2))+'px';}
 
 // ------------------------------------------------------------------ views
@@ -373,7 +378,7 @@ function start(){
   if(params.get('broadcast')==='1'||attract)document.body.classList.add('broadcast');   // e.g. an OBS browser source: /?attract=1
   $('tab-stage').onclick=()=>setView('stage');$('tab-workshop').onclick=()=>setView('workshop');$('attention-go').onclick=()=>setView('workshop');
   $('top-project').onclick=async()=>{const b=$('top-project');if(b.disabled||replay)return;b.disabled=true;
-    try{const r=await chooseProjectFolder();if(r)notice(r.ok?'작업 폴더를 바꿨습니다 · '+r.path:'선택할 수 없는 폴더입니다 · '+r.message);}
+    try{const r=await chooseProjectFolder();if(r)notice(r.ok?'작업 폴더를 바꿨습니다 · '+r.path:r.message.replace(/^PROJECT_SELECTION_REJECTED:\s*/,''),r.ok?5000:0);}
     catch(e){notice('폴더 선택 창을 열지 못했습니다 · '+e.message+' (작업실 탭에서 경로를 직접 입력할 수 있습니다)');}
     finally{b.disabled=false;pollStatus();pollChat();}};
   for(const label of document.querySelectorAll('.slot-label')){label.title='이 역할을 맡을 AI 바꾸기';label.onclick=e=>{e.stopPropagation();openRoleMenu(label);};}

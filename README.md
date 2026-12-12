@@ -14,9 +14,9 @@ sessions instead of pay-per-use API keys.
 > **License: free for personal and research use, no commercial use.**
 
 > 상태: 개인 운영 환경에서 매일 쓰고 있는 코드를 그대로 공개한 것입니다. 윈도우 우선, 한국어 UI.
-> **macOS / Linux: 코드는 준비돼 있지만 미검증입니다** (v3.1.8, 아래 참고). 맥에서 돌려 보신 분은 이슈로 알려 주시면 고맙겠습니다.
+> **macOS:** Apple Silicon과 Python 3.13 기준 실행 방법은 아래를 참고하세요.
 > Status: the code we run daily, published as-is. Windows-first, Korean UI, English comments.
-> **macOS / Linux: supported in code since v3.1.8 but not yet verified on a real Mac** — reports welcome.
+> **macOS:** The quick start below uses Python 3.13 on Apple Silicon.
 
 ---
 
@@ -60,10 +60,9 @@ sessions instead of pay-per-use API keys.
 
 ## 요구 사항 (Requirements)
 
-- Windows 10/11 (매일 쓰는 환경). **macOS / Linux는 미검증**: 프로세스 트리 종료(psutil), 작업본 폴더 열기(`open` / `xdg-open`),
-  CLI 탐색(`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`), 셸 런처(`start-companion.sh`)까지 코드는 갖춰져 있으나
-  실제 맥에서 돌려 보지 못했습니다. 폴더 선택 창은 tkinter라 Homebrew 파이썬은 `brew install python-tk`가 필요하고,
-  없으면 콘솔에 경로를 직접 입력하면 됩니다.
+- Windows 10/11 또는 macOS. macOS에서는 Python 3.13 가상환경 사용을 권장합니다.
+  macOS에서는 시스템 폴더 선택 창을 사용합니다. Windows와 Linux의 폴더 선택 창에는 Python의 Tk 지원이 필요합니다.
+  콘솔의 **작업실 → 경로 직접 입력**에서도 프로젝트를 선택할 수 있습니다.
 - Python 3.9+ 와 `pip install -r requirements.txt`
 - Git
 - 로그인된 CLI 두 개: **Claude Code**(`claude`, `--tools` 옵션을 지원하는 최근 버전), **OpenAI Codex**(`codex`).
@@ -78,7 +77,7 @@ sessions instead of pay-per-use API keys.
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q            # 658개 중 656개 실행 (2개는 실제 CLI용 opt-in), 스텁으로 돕니다 (약 25~35분)
+python -m pytest -q            # 기본 테스트는 스텁 CLI 사용. 실제 CLI·8080 대시보드 테스트는 opt-in.
 ```
 
 2026-12-08 기준 653/656 통과, 3개 실패 (v3.3.1에서 역할별 모델·한도 확인 테스트 20개 추가, 윈도우에서 통과). 실패 3개는 알려진 드리프트입니다: 두 개는 "저장소가 아닌 폴더는 거부"를
@@ -95,25 +94,35 @@ python -m pytest -q            # 658개 중 656개 실행 (2개는 실제 CLI용
 처음 한 번은 **출력된 연결 주소**로 접속하세요. 그 브라우저는 이후 `http://127.0.0.1:8081` 로 바로 열립니다
 (`/classic` 은 작업실 화면). 연결하지 않은 브라우저와 프로그램은 명령을 보낼 수 없습니다.
 
-콘솔 켜기 (macOS / Linux, 미검증):
+콘솔 켜기 (macOS):
 
 ```bash
-chmod +x start-companion.sh stop-companion.sh
-./start-companion.sh           # python3 companion_server.py 를 백그라운드로, PID는 data/companion.pid
-./stop-companion.sh
+python3.13 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+codex login status
+claude auth status
+./start-companion.sh
 ```
 
+시작 스크립트가 출력한 연결 주소로 처음 한 번 접속하세요. 시작·종료 스크립트는 `.venv/bin/python`을 우선 사용합니다.
+종료할 때는 `./stop-companion.sh`를 실행하세요. 다른 Python을 사용하려면 두 스크립트에 같은 `PYTHON` 경로를 지정하세요.
+기동 오류는 `data/companion.err`에서 확인할 수 있습니다.
+
 기본 역할은 HEAD=Claude, BUILDER=Codex, REVIEWER=Claude 입니다. 콘솔의 역할 버튼이나 `config.yaml` 로 바꿀 수 있습니다.
+Claude를 역할 배정과 장애 조치에서 제외하려면 `config.yaml`에 `claude: {enabled: false}`를 지정하고 HEAD·BUILDER·REVIEWER를 사용 가능한 공급자로 설정하세요.
 
 CLI로 바로 한 번 돌리기:
 
 ```bash
 python director.py run -p D:/work/my_project -g "src/calc.py에 add(a, b)를 만들고 테스트를 추가해"
 python director.py mission -p D:/work/my_project -g "회원가입 흐름을 끝까지 구현"
-python director.py do -g "로그인 버그 고쳐" --profile quick     # 미션 + 자동 반영을 한 번에
+python director.py do "로그인 버그 고쳐" --profile quick
 python director.py status
 python director.py clean-worktrees -p D:/work/my_project --dry-run
 ```
+
+macOS에서는 `.venv/bin/python director.py`를 사용하고, `-p`에 `"$HOME/Project/my_project"` 같은 대상 프로젝트의 절대 경로를 넣으세요.
+Solomon을 연동하는 경우에만 `config.yaml`의 `solomon.allowed_roots`와 `solomon.denied`에 macOS 절대 경로를 지정하세요.
 
 ## 호출 수와 토큰 (Measured cost, v3.3.1)
 
@@ -221,7 +230,7 @@ docs/                  설계·마일스톤 기록
 - 각 CLI의 구독 한도(쿼터)에 그대로 종속됩니다. 한도가 끝나면 장애 조치 순서대로 다른 CLI로 넘어갑니다.
 - 리뷰어와 HEAD가 같은 공급자로 몰리면 `REDUCED_INDEPENDENCE` 표시와 함께 통과시킵니다(숨기지 않음).
 - 테스트는 로컬 스텁 CLI로 돕니다. 실제 세 CLI를 끝까지 태우는 E2E는 opt-in 마커로만 돌아갑니다.
-- macOS / Linux는 미검증입니다. 일부 테스트는 윈도우 드라이브 문자 경로(`C:/...`)를 전제로 해서 그 플랫폼에서는 실패할 수 있으며, 제품 동작과는 무관합니다.
+- macOS의 기본 실행 검증은 Apple Silicon과 Python 3.13을 기준으로 합니다. Intel Mac과 Linux는 별도 검증이 필요합니다.
 
 ## 라이선스 (License)
 

@@ -1,4 +1,5 @@
 import sqlite3
+import logging
 import json
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
@@ -205,7 +206,10 @@ def new_chat_session() -> dict:
 def _mode_hint(mode: str, statuses: dict, candidates: list) -> str:
     """One-line meaning of SYSTEM MODE for humans (presentation only; the mode itself comes from ProviderManager)."""
     parts = []
+    enabled = ProviderManager.enabled_domains()
     for dom in ("OPENAI", "ANTHROPIC", "GOOGLE"):
+        if dom not in enabled:
+            continue
         st = statuses.get(dom, "UNKNOWN")
         if st == "HEALTHY":
             continue
@@ -215,9 +219,10 @@ def _mode_hint(mode: str, statuses: dict, candidates: list) -> str:
         else:
             parts.append(f"{label} {st.lower().replace('_', ' ')}")
     if mode == "NORMAL":
-        return "all 3 providers verified"
+        return f"all {len(enabled)} providers verified"
     if mode == "DEGRADED":
-        return ("; ".join(parts) or "2 of 3 providers usable") + " · 2 of 3 usable"
+        usable = sum(statuses.get(dom) == "HEALTHY" or dom in candidates for dom in enabled)
+        return f"{'; '.join(parts)} · {usable} of {len(enabled)} usable" if parts else f"{usable} of {len(enabled)} usable"
     return "insufficient providers" + (": " + "; ".join(parts) if parts else "")
 
 
@@ -234,17 +239,21 @@ def _node_activity(state: str, providers: dict) -> dict:
     out = {"director": state in ACTIVE_STATES, "stage": stage, "nodes": {}}
     for dom in ("OPENAI", "ANTHROPIC", "GOOGLE"):
         rs = roles(dom)
-        active = bool(stage) and ((stage == "HEAD" and "HEAD" in rs) or (stage == "REVIEWER" and "REVIEWER" in rs)
+        enabled = (providers.get(dom) or {}).get("enabled", True)
+        active = enabled and bool(stage) and ((stage == "HEAD" and "HEAD" in rs) or (stage == "REVIEWER" and "REVIEWER" in rs)
                                   or (stage == "BUILDER" and "BUILDER" in rs))
         working_roles = [r for r in rs if r in ("HEAD", "REVIEWER", "BUILDER")]
-        out["nodes"][dom] = {"active": active, "roles": rs, "backup": dom == "ANTHROPIC" and not working_roles and not active}
+        out["nodes"][dom] = {"active": active, "roles": rs, "backup": enabled and dom == "ANTHROPIC" and not working_roles and not active}
     return out
 
 
 def _recovery_summary(preview: dict, providers: dict) -> dict:
     """Short line for the main screen + detailed reasons for the Details panel."""
     short, short_ko, details = [], [], []
+    enabled = ProviderManager.enabled_domains()
     for dom in ("OPENAI", "ANTHROPIC", "GOOGLE"):
+        if dom not in enabled:
+            continue
         st = preview.get("statuses", {}).get(dom, "UNKNOWN")
         row = providers.get(dom, {}) or {}
         if st == "RECOVERING":
@@ -259,22 +268,27 @@ def _recovery_summary(preview: dict, providers: dict) -> dict:
 
 
 def set_project(path: str) -> str:
-    invalidate_status_cache()
     """Explicit project selection from the UI. Returns a SYSTEM message."""
+    invalidate_status_cache()
     cm = ChatManager()
     sid = active_session_id()
+
+    def reject(reason: str) -> str:
+        message = f"PROJECT_SELECTION_REJECTED: {reason}"
+        logging.getLogger(__name__).warning("Project selection rejected for %r: %s", path, reason)
+        if cm.get_session(sid):
+            cm.add_message(sid, "SYSTEM", message)
+        return message
+
     if load_config().get('bootstrap', {}).get('enabled'):
         try:
             from core.bootstrap import prepare_project
             path = prepare_project(path)
         except Exception as exc:
-            if cm.get_session(sid):
-                cm.add_message(sid, "SYSTEM", f"PROJECT_SELECTION_REJECTED: {exc}")
-            return 'PROJECT_SELECTION_REJECTED: ' + str(exc)
+            return reject(str(exc))
     ok, info = validate_project_path(path)
     if not ok:
-        cm.add_message(sid, "SYSTEM", f"PROJECT_SELECTION_REJECTED: {info}") if cm.get_session(sid) else None
-        return f"PROJECT_SELECTION_REJECTED: {info}"
+        return reject(info)
     cm.set_project(sid, info)
     cm.add_message(sid, "SYSTEM", f"PROJECT_SELECTED: {info}")
     return f"PROJECT_SELECTED: {info}"
@@ -293,7 +307,7 @@ def _effective_mode_preview() -> dict:
     """Read-only mode preview for the page: identical policy to the chat gate (candidate = HEAD only)."""
     head_domain = _configured_head_domain()
     only = [head_domain] if head_domain not in ("MOCK", "UNKNOWN") else []
-    return ProviderManager().get_effective_mode_for_next_run(only=only)
+    return ProviderManager().get_effective_mode_for_next_run(only=only, allow_single=autopilot.enabled(load_config()))
 
 
 def _recovery_trial_line(preview: dict, providers: dict) -> str:
@@ -1044,7 +1058,8 @@ def handle_chat_message(msg: str):
     # Only the provider that this chat will actually call (the HEAD) may be a recovery-trial candidate.
     head_domain = orch._get_agent_domain(orch.head)
     pm.mark_trial_candidates(only=[head_domain] if head_domain not in ("MOCK", "UNKNOWN") else [])
-    mode, down = pm.get_failover_mode()
+    proxy = autopilot.enabled(orch.config)
+    mode, down = pm.get_failover_mode(allow_single=True) if proxy else pm.get_failover_mode()
     if mode == FailoverMode.STOP:
         cm.add_message(sid, "SYSTEM", f"SYSTEM STOP: insufficient healthy providers. Down: {', '.join(down)}")
         return
@@ -1069,7 +1084,7 @@ def handle_chat_message(msg: str):
             project_context = {"project_path": None, "existing_files": [], "note": "NO PROJECT SELECTED"}
         from core import usage
         usage.set_context(stage="CHAT", run_id=None, mission_id=None)
-        resp = orch.head.chat(msg, project_context, hist)
+        resp = orch.head_chat(msg, project_context, hist) if proxy else orch.head.chat(msg, project_context, hist)
     except Exception as e:
         # real call failed: record the real provider state (quota/auth/timeout) or leave it (config/unknown)
         head_domain = orch._get_agent_domain(orch.head)
@@ -1094,10 +1109,11 @@ def handle_chat_message(msg: str):
         return
 
     # real call succeeded (exit 0): the only path that promotes RECOVERING/failed -> HEALTHY
-    try:
-        orch._record_provider_success(orch.head)
-    except Exception:
-        pass
+    if not proxy:
+        try:
+            orch._record_provider_success(orch.head)
+        except Exception:
+            pass
 
     head_prov = _head_provenance_record(orch.head)
     if head_prov:
@@ -1272,16 +1288,18 @@ def build_status_payload() -> dict:
     session = cm.get_session(sid) or {}
     recovery = _recovery_summary(preview, providers)
     prov_out = {}
+    enabled_providers = ProviderManager.enabled_domains()
     for name in ('OPENAI', 'ANTHROPIC', 'GOOGLE'):
         data = providers.get(name, {}) or {}
         usage = data.get('usage_percent', None)
         prov_out[name] = {
-            "status": str(data.get('status', 'UNKNOWN')),
-            "role": str(data.get('current_role', 'UNKNOWN')),
+            "status": str(data.get('status', 'UNKNOWN')) if name in enabled_providers else "UNAVAILABLE",
+            "role": str(data.get('current_role', 'UNKNOWN')) if name in enabled_providers else "NONE",
+            "enabled": name in enabled_providers,
             "version": str(data.get('version', 'UNKNOWN')),
             "latency": data.get('last_latency_sec', 0.0) or 0.0,
             "usage": f"{usage}%" if usage is not None else "UNKNOWN",
-            "error": str(data.get('failure_reason', 'NONE') or 'NONE'),
+            "error": str(data.get('failure_reason', 'NONE') or 'NONE') if name in enabled_providers else "config.yaml에서 사용 안 함",
         }
     payload = {
         "server_time": now.isoformat(),
@@ -1308,7 +1326,9 @@ def build_status_payload() -> dict:
         "project_name": Path((session.get("project_path") or "").strip()).name if (session.get("project_path") or "").strip() else "",
         "head_busy": chat_in_flight(),
         "activity": _node_activity(state, prov_out),
-        "system_mode_sentence": I18N.mode_sentence(preview["mode"].value, preview.get("statuses", {})),
+        "system_mode_sentence": I18N.mode_sentence(
+            preview["mode"].value, {d: preview["statuses"].get(d) for d in enabled_providers}, len(preview["usable"])
+        ),
         "stage_sentence": I18N.stage_sentence(state, {d: prov_out[d]["role"] for d in prov_out}),
         "next_step": I18N.NEXT_STEP.get(state, ""),
         "approval": approval_info(current_run['run_id'], raw_state, last_details) if current_run else {"required": False},

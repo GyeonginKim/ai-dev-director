@@ -20,6 +20,9 @@ def validate(roles):
 def apply(config):
     if PATH.exists():
         roles = validate(json.loads(PATH.read_text(encoding='utf-8')))
+        from core.provider_manager import ProviderManager
+        if {DOMAINS[p] for p in roles.values()} - ProviderManager.enabled_domains():
+            return config
         for role, provider in roles.items():
             config.setdefault(role, {}).update(provider=provider, executable=None, model='cli-default')
         config['builder']['mode'] = 'proposal'
@@ -31,6 +34,9 @@ def current(config):
 
 def save(roles):
     roles = validate(roles)
+    from core.provider_manager import ProviderManager
+    if {DOMAINS[p] for p in roles.values()} - ProviderManager.enabled_domains():
+        raise ValueError('config.yaml에서 사용이 꺼진 공급자는 배정할 수 없습니다.')
     with LOCK:
         PATH.parent.mkdir(parents=True, exist_ok=True)
         temp = PATH.with_suffix('.tmp')

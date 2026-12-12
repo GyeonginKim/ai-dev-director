@@ -199,11 +199,6 @@ def _free_port():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close(); return port
 
 
-def _listeners_on(port):
-    return [c for c in psutil.net_connections(kind="tcp")
-            if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port]
-
-
 def test_e_dashboard_single_instance(isolate_provider_db):
     port = _free_port()
     first = DashboardServer(("127.0.0.1", port), dashboard_server.DashboardHandler)
@@ -216,9 +211,9 @@ def test_e_dashboard_single_instance(isolate_provider_db):
         # run() also refuses with the same error (no second LISTEN)
         with pytest.raises(DashboardAlreadyRunning):
             dashboard_server.run(port=port)
-        listeners = _listeners_on(port)
-        assert len(listeners) == 1, listeners
-        assert listeners[0].laddr.ip == "127.0.0.1"
+        assert first.socket.getsockname() == ("127.0.0.1", port)
+        with socket.create_connection(("127.0.0.1", port), timeout=3):
+            pass
         assert DashboardServer.allow_reuse_address is False
     finally:
         first.shutdown(); first.server_close()

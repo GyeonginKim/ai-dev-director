@@ -121,9 +121,9 @@ def test_activity_payload_shows_missions_and_workload(tmp_path):
 def test_urls_in_an_order_are_not_mistaken_for_document_paths(tmp_path):
     from core.builder_context import referenced_documents
     from schemas.order import OrderSchema
-    doc = tmp_path / "spec.md"
+    doc = tmp_path / "제품 명세.md"
     doc.write_text("SPEC", encoding="utf-8")
-    order = OrderSchema(goal="Call LM Studio at http://127.0.0.1:1234/v1 with model qwen; then update docs/SPEC.md. "
+    order = OrderSchema(goal="Read https://example.com/docs/spec.md, then update docs/SPEC.md. "
                              f"Read {doc} for details.", allowed_paths=["src/**"])
     assert referenced_documents(order) == {str(doc): "SPEC"}
     missing = OrderSchema(goal="See E:\\no\\such\\file.md please", allowed_paths=["src/**"])

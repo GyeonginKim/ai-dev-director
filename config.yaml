@@ -3,28 +3,30 @@
 # (Claude Code / OpenAI Codex). API keys, bearer tokens and endpoint overrides in the environment are stripped before
 # any CLI call. Limits: see "알려진 한계" in the README.
 
+
 head:
-  provider: claude        # HEAD plans and directs corrections; the Reviewer judges independently.
+  provider: codex
   # The model is whatever the CLI account's default model is; model flags are not passed through.
   executable: null        # Discovered automatically (PATH or the standard install folder)
 
 builder:
   mode: proposal          # Builder returns whole files as JSON; the Director validates and writes them.
-  provider: codex         # BUILDER: OpenAI Codex CLI (failover: claude)
-  model: codex-cli
-  executable: null        # Discovered automatically via resolve_cli('codex')
+  provider: antigravity
+  executable: null
 
 reviewer:
-  provider: claude        # REVIEWER: Claude Code CLI (failover: codex)
-  model: claude-code-cli
-  executable: null        # Discovered automatically via resolve_cli('claude')
+  provider: codex
+  executable: null
+
+claude:
+  enabled: false          # Exclude Claude from both role selection and failover.
 
 # Google Antigravity (`agy`) is OFF by default. Google's Antigravity FAQ says that wrapping `agy` inside another
 # application is not supported on consumer plans and can lead to account suspension
 # (https://antigravity.google/docs/faq/). Turn it on only if your plan allows it and you accept that risk; then
 # `provider: antigravity` works for a role again and the three-way TRIAD research mode becomes available.
 antigravity:
-  enabled: false
+  enabled: true #false
 
 # Model and reasoning effort per role (v3.3.1). Empty = whatever the CLI account defaults to.
 # Roles: head, head_decision (HEAD judging a finished milestone; inherits from head), builder, reviewer.
@@ -93,7 +95,10 @@ bootstrap:
 #     verification:
 #       build_command: ["npm", "run", "build"]
 #       test_command: "python -m pytest -q"
-projects: {}
+projects:
+  "/Users/kimgyeong-in/Project/momo-pages":
+    verification:
+      test_command: ["npm", "run", "typecheck"]
 
 autonomy:
   enabled: true

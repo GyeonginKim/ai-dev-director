@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.venv/
 
 # runtime state is never source
 data/*
@@ -16,3 +17,4 @@ companion.local.json
 *.token
 *.db
 *.sqlite3
+.DS_Store

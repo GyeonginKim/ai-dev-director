@@ -2,8 +2,7 @@ import pytest
 import sqlite3
 from pathlib import Path
 from core.provider_manager import ProviderManager, ProviderStatus, FailoverMode
-import requests
-import json
+from urllib.request import urlopen
 
 def get_db(tmp_path):
     db_path = tmp_path / "director.db"
@@ -126,9 +125,9 @@ def test_e_cli_timeout(tmp_path):
 def test_f_dashboard():
     # We can fetch the dashboard locally
     try:
-        resp = requests.get("http://localhost:8080/")
-        assert resp.status_code == 200
-        html = resp.text
+        with urlopen("http://127.0.0.1:8080/", timeout=5) as response:
+            assert response.status == 200
+            html = response.read().decode("utf-8")
         assert "AI DEV DIRECTOR" in html
         assert "OPENAI" in html
         assert "ANTHROPIC" in html

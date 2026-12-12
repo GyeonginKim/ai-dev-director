@@ -1,20 +1,26 @@
 import http.client
 import json
+import os
 import threading
 from types import SimpleNamespace
 import pytest
-from companion_server import CompanionHandler
-from dashboard_server import DashboardServer
+from companion_server import CompanionHandler, CompanionServer
+from dashboard_server import DashboardAlreadyRunning
 
 
 @pytest.fixture
 def http_server():
-    server = DashboardServer(('127.0.0.1', 0), CompanionHandler)
+    server = CompanionServer(('127.0.0.1', 0), CompanionHandler)
     server.bridge_token = 'test-token'
     server.bridge = SimpleNamespace(submit=lambda p: {'status': 'submitted'}, list=lambda: [])
     thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
-    yield server
-    server.shutdown(); server.server_close(); thread.join(timeout=2)
+    try:
+        yield server
+    finally:
+        if thread.is_alive():
+            server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def request(server, method='POST', path='/bridge/orders', body='{}', headers=None):
@@ -53,3 +59,15 @@ def test_console_static_served(http_server):
     code, body = request(http_server, 'GET', '/', headers={'Cookie': 'director_session=test-token'})
     assert code == 200 and 'AI DEV 작업실'.encode() in body
     assert request(http_server, 'GET', '/console.js')[0] == 200
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX socket address reuse')
+def test_companion_can_restart_but_cannot_bind_twice(http_server):
+    address = http_server.server_address
+    assert request(http_server, 'GET', '/')[0] == 403
+    with pytest.raises(DashboardAlreadyRunning):
+        CompanionServer(address, CompanionHandler)
+    http_server.shutdown()
+    http_server.server_close()
+    with CompanionServer(address, CompanionHandler) as restarted:
+        assert restarted.server_address == address
