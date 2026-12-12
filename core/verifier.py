@@ -13,6 +13,20 @@ class Verifier:
     """Orchestrator-driven verification executing build, test, and git checks."""
 
     @staticmethod
+    def _split_command(cmd_str: str) -> List[str]:
+        """Command string -> argv. Windows keeps the non-POSIX split (backslashes in paths are not escapes) and strips
+        the surrounding quotes itself. macOS/Linux use POSIX rules, so `"my dir/x"` and `my\\ dir/x` stay one token."""
+        if os.name != "nt":
+            return shlex.split(cmd_str, posix=True)
+        argv = []
+        for t in shlex.split(cmd_str, posix=False):
+            if len(t) >= 2 and ((t[0] == '"' and t[-1] == '"') or (t[0] == "'" and t[-1] == "'")):
+                argv.append(t[1:-1])
+            else:
+                argv.append(t)
+        return argv
+
+    @staticmethod
     def _execute_cmd(cmd_str: Optional[Union[str, List[str]]], cwd: Path, timeout: float = 120.0) -> Dict[str, Any]:
         if not cmd_str:
             return {"command": None, "executed": False, "passed": True, "output": "No command specified"}
@@ -30,13 +44,7 @@ class Verifier:
             if isinstance(cmd_str, list):
                 argv = list(cmd_str)
             else:
-                raw_tokens = shlex.split(cmd_str, posix=False)
-                argv = []
-                for t in raw_tokens:
-                    if len(t) >= 2 and ((t[0] == '"' and t[-1] == '"') or (t[0] == "'" and t[-1] == "'")):
-                        argv.append(t[1:-1])
-                    else:
-                        argv.append(t)
+                argv = Verifier._split_command(cmd_str)
 
             if not argv:
                 return {"command": cmd_str, "executed": False, "passed": True, "output": "Empty command"}
@@ -45,7 +53,7 @@ class Verifier:
             if argv[0] in ("python", "python3"):
                 argv[0] = sys.executable
             else:
-                resolved = shutil.which(argv[0])
+                resolved = shutil.which(argv[0], path=env.get("PATH"))
                 if resolved:
                     argv[0] = resolved
 

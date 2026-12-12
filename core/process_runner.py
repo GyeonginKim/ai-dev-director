@@ -1,5 +1,6 @@
 import ntpath
 import os
+import signal
 import sys
 import time
 import logging
@@ -58,7 +59,7 @@ class ProcessTreeRunner:
     - Spawns subprocesses with shell=False
     - Tracks process tree and monitors timeouts (hard timeout + no-output timeout)
     - Records heartbeats every 30s
-    - Terminates entire process tree using taskkill /PID <pid> /T /F
+    - Terminates entire process tree (Windows: taskkill /PID <pid> /T /F; macOS/Linux: process-group SIGKILL + psutil)
     - Verifies process.poll() confirms termination
     """
     blocked_real_cli_calls: List[List[str]] = []   # real-CLI launches refused under DIRECTOR_TESTING=1
@@ -78,15 +79,42 @@ class ProcessTreeRunner:
         return killed
 
     @staticmethod
+    def _is_gone(pid: int) -> bool:
+        """True when the pid no longer exists or is only a zombie. On macOS/Linux a killed child stays a zombie
+        until its parent reaps it, and psutil.pid_exists() keeps reporting True for it."""
+        try:
+            return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            return True
+        except psutil.Error:
+            return not psutil.pid_exists(pid)
+
+    @staticmethod
+    def _kill_posix_group(pid: int) -> None:
+        """SIGKILL the whole process group of `pid` when it leads its own group (every CLI started by _run_process
+        does: start_new_session=True). Catches grandchildren that were re-parented to launchd/init and that a
+        psutil children() walk can no longer see. Never touches the Director's own group."""
+        try:
+            pgid = os.getpgid(pid)
+            if pgid != pid or pgid == os.getpgrp():
+                return
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError) as e:
+            logger.debug(f"killpg on PID {pid} skipped: {e}")
+
+    @staticmethod
     def kill_process_tree(pid: int) -> bool:
         """
-        Kills process and all its children. Windows: taskkill /PID <pid> /T /F first, psutil cleanup after.
-        macOS/Linux: psutil walks the tree itself (taskkill does not exist there).
+        Kills process and all its children.
+        Windows: taskkill /PID <pid> /T /F first, psutil cleanup after.
+        macOS/Linux: snapshot the descendants with psutil, SIGKILL the process group, then SIGKILL the snapshot
+        (taskkill does not exist there).
         """
         if not psutil.pid_exists(pid):
             return True
 
         # 1. Primary on Windows: taskkill takes the whole tree down in one call
+        snapshot: List[psutil.Process] = []
         if os.name == "nt":
             try:
                 subprocess.run(
@@ -99,12 +127,18 @@ class ProcessTreeRunner:
                 )
             except Exception as e:
                 logger.warning(f"taskkill failed on PID {pid}: {e}")
+        else:
+            try:
+                snapshot = psutil.Process(pid).children(recursive=True)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                snapshot = []
+            ProcessTreeRunner._kill_posix_group(pid)
 
         # 2. Safety cleanup with psutil
         try:
             if psutil.pid_exists(pid):
                 p = psutil.Process(pid)
-                for child in p.children(recursive=True):
+                for child in snapshot + p.children(recursive=True):
                     try:
                         child.kill()
                     except (psutil.NoSuchProcess, psutil.AccessDenied):
@@ -114,7 +148,9 @@ class ProcessTreeRunner:
             pass
 
         time.sleep(0.1)
-        return not psutil.pid_exists(pid)
+        if os.name == "nt":
+            return not psutil.pid_exists(pid)
+        return ProcessTreeRunner._is_gone(pid)
 
     @classmethod
     def run(
@@ -220,7 +256,9 @@ class ProcessTreeRunner:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
-            errors="replace"
+            errors="replace",
+            # own session/process group on macOS/Linux so the whole tree can be killed by group (Windows: taskkill /T)
+            start_new_session=(os.name != "nt"),
         )
         pid = process.pid
         with _ACTIVE_LOCK:
@@ -291,7 +329,7 @@ class ProcessTreeRunner:
             _ACTIVE.pop(pid, None)
 
         if timed_out:
-            # Terminate entire process tree using taskkill /PID <pid> /T /F
+            # Terminate the entire process tree (see kill_process_tree)
             cls.kill_process_tree(pid)
 
             # Confirm process.poll() is not None
