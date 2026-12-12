@@ -1,5 +1,7 @@
+import atexit
 import ntpath
 import os
+import signal
 import sys
 import time
 import logging
@@ -11,7 +13,7 @@ import psutil
 logger = logging.getLogger("director.process_runner")
 
 _ACTIVE: Dict[int, str] = {}          # pid -> executable, for every CLI the runner currently has alive
-_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_LOCK = threading.RLock()      # re-entrant: the SIGTERM handler runs on the main thread, maybe inside a `with`
 
 
 def active_processes() -> Dict[int, str]:
@@ -58,7 +60,7 @@ class ProcessTreeRunner:
     - Spawns subprocesses with shell=False
     - Tracks process tree and monitors timeouts (hard timeout + no-output timeout)
     - Records heartbeats every 30s
-    - Terminates entire process tree using taskkill /PID <pid> /T /F
+    - Terminates entire process tree (Windows: taskkill /PID <pid> /T /F; macOS/Linux: process-group SIGKILL + psutil)
     - Verifies process.poll() confirms termination
     """
     blocked_real_cli_calls: List[List[str]] = []   # real-CLI launches refused under DIRECTOR_TESTING=1
@@ -78,15 +80,42 @@ class ProcessTreeRunner:
         return killed
 
     @staticmethod
+    def _is_gone(pid: int) -> bool:
+        """True when the pid no longer exists or is only a zombie. On macOS/Linux a killed child stays a zombie
+        until its parent reaps it, and psutil.pid_exists() keeps reporting True for it."""
+        try:
+            return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            return True
+        except psutil.Error:
+            return not psutil.pid_exists(pid)
+
+    @staticmethod
+    def _kill_posix_group(pid: int) -> None:
+        """SIGKILL the whole process group of `pid` when it leads its own group (every CLI started by _run_process
+        does: start_new_session=True). Catches grandchildren that were re-parented to launchd/init and that a
+        psutil children() walk can no longer see. Never touches the Director's own group."""
+        try:
+            pgid = os.getpgid(pid)
+            if pgid != pid or pgid == os.getpgrp():
+                return
+            os.killpg(pgid, getattr(signal, "SIGKILL", 9))
+        except (ProcessLookupError, PermissionError, OSError) as e:
+            logger.debug(f"killpg on PID {pid} skipped: {e}")
+
+    @staticmethod
     def kill_process_tree(pid: int) -> bool:
         """
-        Kills process and all its children. Windows: taskkill /PID <pid> /T /F first, psutil cleanup after.
-        macOS/Linux: psutil walks the tree itself (taskkill does not exist there).
+        Kills process and all its children.
+        Windows: taskkill /PID <pid> /T /F first, psutil cleanup after.
+        macOS/Linux: snapshot the descendants with psutil, SIGKILL the process group, then SIGKILL the snapshot
+        (taskkill does not exist there).
         """
         if not psutil.pid_exists(pid):
             return True
 
         # 1. Primary on Windows: taskkill takes the whole tree down in one call
+        snapshot: List[psutil.Process] = []
         if os.name == "nt":
             try:
                 subprocess.run(
@@ -99,8 +128,20 @@ class ProcessTreeRunner:
                 )
             except Exception as e:
                 logger.warning(f"taskkill failed on PID {pid}: {e}")
+        else:
+            try:
+                snapshot = psutil.Process(pid).children(recursive=True)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                snapshot = []
+            ProcessTreeRunner._kill_posix_group(pid)
 
-        # 2. Safety cleanup with psutil
+        # 2. Safety cleanup with psutil. The snapshot is killed even when the leader is already gone (the run thread
+        #    may have reaped it right after the group kill): a grandchild that started its own session survives killpg.
+        for child in snapshot:
+            try:
+                child.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
         try:
             if psutil.pid_exists(pid):
                 p = psutil.Process(pid)
@@ -114,7 +155,20 @@ class ProcessTreeRunner:
             pass
 
         time.sleep(0.1)
-        return not psutil.pid_exists(pid)
+        if os.name == "nt":
+            return not psutil.pid_exists(pid)
+        return ProcessTreeRunner._is_gone(pid)
+
+    @classmethod
+    def _abort_run(cls, process, pid: int) -> None:
+        """The Director is leaving this run (exception / signal): untrack the CLI and take its whole tree down."""
+        with _ACTIVE_LOCK:
+            _ACTIVE.pop(pid, None)
+        cls.kill_process_tree(pid)
+        try:
+            process.wait(timeout=2.0)
+        except Exception:
+            pass
 
     @classmethod
     def run(
@@ -201,6 +255,7 @@ class ProcessTreeRunner:
                     f"(use @pytest.mark.integration_cli for real-CLI tests)"
                 )
 
+        install_termination_handlers()            # no-op when already installed / off the main thread / on Windows
         start_time = time.time()
         last_output_time = [start_time]
         last_heartbeat_time = [start_time]
@@ -220,7 +275,9 @@ class ProcessTreeRunner:
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
-            errors="replace"
+            errors="replace",
+            # own session/process group on macOS/Linux so the whole tree can be killed by group (Windows: taskkill /T)
+            start_new_session=(os.name != "nt"),
         )
         pid = process.pid
         with _ACTIVE_LOCK:
@@ -233,6 +290,9 @@ class ProcessTreeRunner:
                 process.stdin.close()
             except Exception as e:
                 logger.warning(f"[ProcessTreeRunner] Failed to write to stdin: {e}")
+            except BaseException:
+                cls._abort_run(process, pid)       # Ctrl-C while a large prompt is still being written
+                raise
 
         def _reader(pipe, chunk_list):
             try:
@@ -251,47 +311,53 @@ class ProcessTreeRunner:
         timed_out = False
         timeout_reason = None
 
-        while True:
-            # Check if process naturally finished
-            ret = process.poll()
-            if ret is not None:
-                break
+        try:
+            while True:
+                # Check if process naturally finished
+                ret = process.poll()
+                if ret is not None:
+                    break
 
-            now = time.time()
-            elapsed = now - start_time
+                now = time.time()
+                elapsed = now - start_time
 
-            # 1. Heartbeat check (every 30s)
-            if (now - last_heartbeat_time[0]) >= heartbeat_interval:
-                last_heartbeat_time[0] = now
-                logger.info(f"[Heartbeat] PID {pid} running for {elapsed:.1f}s")
-                if on_heartbeat:
-                    try:
-                        on_heartbeat(pid, elapsed)
-                    except Exception:
-                        pass
+                # 1. Heartbeat check (every 30s)
+                if (now - last_heartbeat_time[0]) >= heartbeat_interval:
+                    last_heartbeat_time[0] = now
+                    logger.info(f"[Heartbeat] PID {pid} running for {elapsed:.1f}s")
+                    if on_heartbeat:
+                        try:
+                            on_heartbeat(pid, elapsed)
+                        except Exception:
+                            pass
 
-            # 2. Hard timeout check
-            if elapsed >= timeout:
-                timed_out = True
-                timeout_reason = f"HARD_TIMEOUT: Exceeded {timeout}s"
-                logger.error(f"[ProcessTreeRunner] PID {pid} exceeded hard timeout ({timeout}s). Terminating process tree...")
-                break
+                # 2. Hard timeout check
+                if elapsed >= timeout:
+                    timed_out = True
+                    timeout_reason = f"HARD_TIMEOUT: Exceeded {timeout}s"
+                    logger.error(f"[ProcessTreeRunner] PID {pid} exceeded hard timeout ({timeout}s). Terminating process tree...")
+                    break
 
-            # 3. No-output timeout check
-            if no_output_timeout and (now - last_output_time[0]) >= no_output_timeout:
-                timed_out = True
-                timeout_reason = f"NO_OUTPUT_TIMEOUT: No output for {no_output_timeout}s"
-                logger.error(f"[ProcessTreeRunner] PID {pid} produced no output for {no_output_timeout}s. Terminating process tree...")
-                break
+                # 3. No-output timeout check
+                if no_output_timeout and (now - last_output_time[0]) >= no_output_timeout:
+                    timed_out = True
+                    timeout_reason = f"NO_OUTPUT_TIMEOUT: No output for {no_output_timeout}s"
+                    logger.error(f"[ProcessTreeRunner] PID {pid} produced no output for {no_output_timeout}s. Terminating process tree...")
+                    break
 
-            time.sleep(0.05)
+                time.sleep(0.05)
+        except BaseException:
+            # Ctrl-C / SystemExit in the Director: the CLI has its own session on macOS/Linux, so the terminal's
+            # SIGINT no longer reaches it. Take its tree down before propagating.
+            cls._abort_run(process, pid)
+            raise
 
         duration_sec = round(time.time() - start_time, 3)
         with _ACTIVE_LOCK:
             _ACTIVE.pop(pid, None)
 
         if timed_out:
-            # Terminate entire process tree using taskkill /PID <pid> /T /F
+            # Terminate the entire process tree (see kill_process_tree)
             cls.kill_process_tree(pid)
 
             # Confirm process.poll() is not None
@@ -335,3 +401,36 @@ class ProcessTreeRunner:
             pid=pid,
             timeout_reason=None
         )
+
+
+def _terminate_handler(signum, frame):
+    """SIGTERM/SIGHUP to the Director (kill, launchd stop, closed terminal): the CLIs are in their own sessions and
+    would survive the default action, so take them down first, then die by the same signal."""
+    try:
+        ProcessTreeRunner.kill_active()
+    finally:
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+
+def install_termination_handlers() -> bool:
+    """POSIX only, main thread only, and only for signals that still have the default action (an application's own
+    handler is never replaced). Returns True when at least one handler was installed."""
+    if os.name == "nt" or threading.current_thread() is not threading.main_thread():
+        return False
+    installed = False
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        try:
+            if sig is not None and signal.getsignal(sig) == signal.SIG_DFL:
+                signal.signal(sig, _terminate_handler)
+                installed = True
+        except (ValueError, OSError):
+            continue
+    return installed
+
+
+if os.name != "nt":
+    # POSIX CLIs live in their own session, so nothing else stops them when the Director exits normally or by signal.
+    atexit.register(ProcessTreeRunner.kill_active)
+    install_termination_handlers()
