@@ -69,7 +69,7 @@ def test_timeout_kills_a_grandchild_that_was_reparented_to_init():
     res = pr.ProcessTreeRunner.run([sys.executable, "-c", top], timeout=3.0, heartbeat_interval=1.0)
     assert res.timed_out
     orphan = int(next(ln for ln in res.stdout.splitlines() if ln.startswith("ORPHAN")).split()[1])
-    assert _wait(lambda: not psutil.pid_exists(orphan)), f"orphaned grandchild {orphan} survived the tree kill"
+    assert _wait(lambda: pr.ProcessTreeRunner._is_gone(orphan)), f"orphaned grandchild {orphan} survived the tree kill"
 
 
 @posix_only
@@ -100,16 +100,72 @@ def test_is_gone_treats_a_zombie_as_dead_and_a_live_process_as_alive():
     assert pr.ProcessTreeRunner._is_gone(live.pid) is True       # reaped: no such process
 
 
+@posix_only
+def test_a_grandchild_in_its_own_session_dies_even_if_the_leader_is_reaped_first(monkeypatch):
+    """kill_active (dashboard thread) vs the run thread: once the leader is reaped, the psutil snapshot taken before
+    the group kill must still be killed; a grandchild with its own session is not reached by killpg."""
+    child_code = ("import subprocess, sys, time; "
+                  "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True); "
+                  "print(p.pid, flush=True); time.sleep(60)")
+    leader = subprocess.Popen([sys.executable, "-c", child_code], stdout=subprocess.PIPE, text=True,
+                              start_new_session=True)
+    try:
+        grandchild = int(leader.stdout.readline())
+        real_group_kill = pr.ProcessTreeRunner._kill_posix_group
+
+        def group_kill_then_reap(pid):
+            real_group_kill(pid)
+            leader.wait()                                  # the run thread's poll() reaps the leader right here
+        monkeypatch.setattr(pr.ProcessTreeRunner, "_kill_posix_group", staticmethod(group_kill_then_reap))
+        pr.ProcessTreeRunner.kill_process_tree(leader.pid)
+        assert _wait(lambda: pr.ProcessTreeRunner._is_gone(grandchild)), "snapshot grandchild survived"
+    finally:
+        leader.kill()
+        leader.wait()
+        leader.stdout.close()
+
+
+@posix_only
+def test_sigint_to_the_director_takes_the_cli_down_with_it(tmp_path):
+    """The CLI has its own session, so the terminal's Ctrl-C does not reach it any more; the Director must."""
+    pid_file = tmp_path / "cli.pid"
+    cli_code = f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parent.parent)!r})\n"
+        "from core.process_runner import ProcessTreeRunner\n"
+        f"ProcessTreeRunner.run([sys.executable, '-c', {cli_code!r}], timeout=120)\n", encoding="utf-8")
+    director = subprocess.Popen([sys.executable, str(driver)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+    cli_pid = None
+    try:
+        assert _wait(lambda: pid_file.exists() and pid_file.read_text().isdigit(), 20), "CLI never started"
+        cli_pid = int(pid_file.read_text())
+        time.sleep(0.3)                                    # the Director is now inside its wait loop
+        director.send_signal(signal.SIGINT)
+        director.wait(timeout=15)
+        assert _wait(lambda: pr.ProcessTreeRunner._is_gone(cli_pid)), "CLI outlived the interrupted Director"
+    finally:
+        director.kill()
+        director.wait()
+        if cli_pid and psutil.pid_exists(cli_pid):
+            try:
+                psutil.Process(cli_pid).kill()
+            except psutil.Error:
+                pass
+
+
 def test_group_kill_never_signals_the_directors_own_group(monkeypatch):
     sent = []
-    monkeypatch.setattr(pr.os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
-    monkeypatch.setattr(pr.os, "getpgrp", lambda: 500)
-    monkeypatch.setattr(pr.os, "getpgid", lambda pid: 500)          # same group as the Director
+    monkeypatch.setattr(pr.os, "killpg", lambda pgid, sig: sent.append((pgid, sig)), raising=False)
+    monkeypatch.setattr(pr.os, "getpgrp", lambda: 500, raising=False)
+    monkeypatch.setattr(pr.os, "getpgid", lambda pid: 500, raising=False)          # same group as the Director
     pr.ProcessTreeRunner._kill_posix_group(500)
-    monkeypatch.setattr(pr.os, "getpgid", lambda pid: 77)           # pid 321 is not a group leader
+    monkeypatch.setattr(pr.os, "getpgid", lambda pid: 77, raising=False)           # pid 321 is not a group leader
     pr.ProcessTreeRunner._kill_posix_group(321)
     assert sent == []
-    monkeypatch.setattr(pr.os, "getpgid", lambda pid: pid)          # a session leader of its own
+    monkeypatch.setattr(pr.os, "getpgid", lambda pid: pid, raising=False)          # a session leader of its own
     pr.ProcessTreeRunner._kill_posix_group(321)
     assert sent == [(321, signal.SIGKILL)]
 
@@ -117,7 +173,7 @@ def test_group_kill_never_signals_the_directors_own_group(monkeypatch):
 def test_group_kill_ignores_a_process_that_is_already_gone(monkeypatch):
     def gone(pid):
         raise ProcessLookupError
-    monkeypatch.setattr(pr.os, "getpgid", gone)
+    monkeypatch.setattr(pr.os, "getpgid", gone, raising=False)
     pr.ProcessTreeRunner._kill_posix_group(321)                    # must not raise
 
 
@@ -155,7 +211,7 @@ def test_unset_windows_variables_add_no_cwd_relative_candidates(monkeypatch, tmp
     monkeypatch.setattr(eu.Path, "home", classmethod(lambda cls: tmp_path / "home"))
     seen = _record_candidates(monkeypatch)
     assert eu.resolve_cli(name) is None
-    assert seen and all(os.path.isabs(c) for c in seen), seen
+    assert seen and all(Path(c).parts[0] not in ("npm", "agy", ".", "..") for c in seen), seen
     assert not any("npm" in Path(c).parts or c.endswith(".exe") or c.endswith(".cmd") for c in seen)
 
 
@@ -207,6 +263,19 @@ def test_a_path_hit_is_returned_unresolved_on_posix(monkeypatch, tmp_path):
     assert usage.provider_of(eu.resolve_cli("codex")) == "OPENAI"
 
 
+@posix_only
+def test_a_path_hit_through_a_symlink_and_dotdot_is_not_rewritten(monkeypatch, tmp_path):
+    real = tmp_path / "real" / "deep"
+    real.mkdir(parents=True)
+    (tmp_path / "real" / "codex").write_text("#!/bin/sh\n", encoding="utf-8")
+    (tmp_path / "real" / "codex").chmod(0o755)
+    (tmp_path / "link").symlink_to(real)                 # link/.. is real/, but textually it is tmp_path
+    hit = str(tmp_path / "link" / ".." / "codex")
+    monkeypatch.setattr(eu.shutil, "which", lambda name: hit)
+    assert eu.resolve_cli("codex") == hit
+    assert os.path.exists(eu.resolve_cli("codex"))
+
+
 def test_windows_resolves_the_path_hit(monkeypatch):
     class FakePath:                        # pathlib cannot build a WindowsPath on this OS while os.name is patched
         def __init__(self, p):
@@ -255,13 +324,22 @@ def test_posix_env_gets_the_package_manager_folders_appended(monkeypatch, tmp_pa
     assert eu.get_sanitized_env()["PATH"].split(os.pathsep) == [str(present), "/usr/bin"]
 
 
-def test_posix_env_gets_a_path_when_none_was_inherited(monkeypatch, tmp_path):
-    present = tmp_path / "bin"
-    present.mkdir()
-    monkeypatch.setattr(eu, "_tool_dirs", lambda: [present])
+def test_posix_env_without_path_keeps_the_os_default_search_path(monkeypatch, tmp_path):
+    """An env var that is absent means execvp falls back to /bin:/usr/bin; setting PATH to the package-manager
+    folders alone would have taken those away."""
+    (tmp_path / "bin").mkdir()
+    monkeypatch.setattr(eu, "_tool_dirs", lambda: [tmp_path / "bin"])
     monkeypatch.setattr(eu.os, "name", "posix")
     monkeypatch.delenv("PATH", raising=False)
-    assert eu.get_sanitized_env()["PATH"] == str(present)
+    assert "PATH" not in eu.get_sanitized_env()
+
+
+def test_posix_env_keeps_empty_path_entries(monkeypatch, tmp_path):
+    (tmp_path / "bin").mkdir()
+    monkeypatch.setattr(eu, "_tool_dirs", lambda: [tmp_path / "bin"])
+    monkeypatch.setattr(eu.os, "name", "posix")
+    monkeypatch.setenv("PATH", "/usr/bin::/bin")
+    assert eu.get_sanitized_env()["PATH"].split(os.pathsep) == ["/usr/bin", "", "/bin", str(tmp_path / "bin")]
 
 
 def test_windows_env_path_is_left_alone(monkeypatch, tmp_path):

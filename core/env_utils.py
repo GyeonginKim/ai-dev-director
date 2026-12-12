@@ -40,8 +40,8 @@ def get_sanitized_env() -> Dict[str, str]:
     for k in list(env):
         if is_billing_variable(k):
             env.pop(k, None)
-    if os.name != "nt":
-        env["PATH"] = _with_tool_dirs(env.get("PATH", ""))
+    if os.name != "nt" and env.get("PATH"):          # no PATH at all -> keep the OS default search path
+        env["PATH"] = _with_tool_dirs(env["PATH"])
     return env
 
 
@@ -56,7 +56,7 @@ def _with_tool_dirs(path_value: str) -> str:
     """PATH with the existing folders from _tool_dirs() appended when missing. A Director started from Finder, a
     launchd job or an IDE gets the minimal `/usr/bin:/bin:/usr/sbin:/sbin` PATH, where `#!/usr/bin/env node` CLIs
     (codex) and Homebrew's git/python cannot be found. Appended, never prepended: the user's own order wins."""
-    parts = [p for p in path_value.split(os.pathsep) if p]
+    parts = path_value.split(os.pathsep)             # empty entries (= cwd) are kept as they are
     for d in _tool_dirs():
         try:
             if str(d) not in parts and d.is_dir():
@@ -205,7 +205,10 @@ def _stable_path(p: str) -> str:
     symlinks: Claude's native installer links ~/.local/bin/claude -> .../versions/2.1.x and npm links codex -> codex.js,
     so resolving changes the basename that the provider mapping, the model flags and the real-CLI guard key on."""
     try:
-        return str(Path(p).resolve()) if os.name == "nt" else os.path.abspath(p)
+        if os.name == "nt":
+            return str(Path(p).resolve())
+        # abspath() would fold `..` textually and break a path that goes through a symlink; only anchor a relative one
+        return p if os.path.isabs(p) else os.path.join(os.getcwd(), p)
     except (PermissionError, OSError):
         return str(p)
 

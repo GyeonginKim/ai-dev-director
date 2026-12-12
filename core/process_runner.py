@@ -1,3 +1,4 @@
+import atexit
 import ntpath
 import os
 import signal
@@ -134,11 +135,17 @@ class ProcessTreeRunner:
                 snapshot = []
             ProcessTreeRunner._kill_posix_group(pid)
 
-        # 2. Safety cleanup with psutil
+        # 2. Safety cleanup with psutil. The snapshot is killed even when the leader is already gone (the run thread
+        #    may have reaped it right after the group kill): a grandchild that started its own session survives killpg.
+        for child in snapshot:
+            try:
+                child.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
         try:
             if psutil.pid_exists(pid):
                 p = psutil.Process(pid)
-                for child in snapshot + p.children(recursive=True):
+                for child in p.children(recursive=True):
                     try:
                         child.kill()
                     except (psutil.NoSuchProcess, psutil.AccessDenied):
@@ -289,40 +296,52 @@ class ProcessTreeRunner:
         timed_out = False
         timeout_reason = None
 
-        while True:
-            # Check if process naturally finished
-            ret = process.poll()
-            if ret is not None:
-                break
+        try:
+            while True:
+                # Check if process naturally finished
+                ret = process.poll()
+                if ret is not None:
+                    break
 
-            now = time.time()
-            elapsed = now - start_time
+                now = time.time()
+                elapsed = now - start_time
 
-            # 1. Heartbeat check (every 30s)
-            if (now - last_heartbeat_time[0]) >= heartbeat_interval:
-                last_heartbeat_time[0] = now
-                logger.info(f"[Heartbeat] PID {pid} running for {elapsed:.1f}s")
-                if on_heartbeat:
-                    try:
-                        on_heartbeat(pid, elapsed)
-                    except Exception:
-                        pass
+                # 1. Heartbeat check (every 30s)
+                if (now - last_heartbeat_time[0]) >= heartbeat_interval:
+                    last_heartbeat_time[0] = now
+                    logger.info(f"[Heartbeat] PID {pid} running for {elapsed:.1f}s")
+                    if on_heartbeat:
+                        try:
+                            on_heartbeat(pid, elapsed)
+                        except Exception:
+                            pass
 
-            # 2. Hard timeout check
-            if elapsed >= timeout:
-                timed_out = True
-                timeout_reason = f"HARD_TIMEOUT: Exceeded {timeout}s"
-                logger.error(f"[ProcessTreeRunner] PID {pid} exceeded hard timeout ({timeout}s). Terminating process tree...")
-                break
+                # 2. Hard timeout check
+                if elapsed >= timeout:
+                    timed_out = True
+                    timeout_reason = f"HARD_TIMEOUT: Exceeded {timeout}s"
+                    logger.error(f"[ProcessTreeRunner] PID {pid} exceeded hard timeout ({timeout}s). Terminating process tree...")
+                    break
 
-            # 3. No-output timeout check
-            if no_output_timeout and (now - last_output_time[0]) >= no_output_timeout:
-                timed_out = True
-                timeout_reason = f"NO_OUTPUT_TIMEOUT: No output for {no_output_timeout}s"
-                logger.error(f"[ProcessTreeRunner] PID {pid} produced no output for {no_output_timeout}s. Terminating process tree...")
-                break
+                # 3. No-output timeout check
+                if no_output_timeout and (now - last_output_time[0]) >= no_output_timeout:
+                    timed_out = True
+                    timeout_reason = f"NO_OUTPUT_TIMEOUT: No output for {no_output_timeout}s"
+                    logger.error(f"[ProcessTreeRunner] PID {pid} produced no output for {no_output_timeout}s. Terminating process tree...")
+                    break
 
-            time.sleep(0.05)
+                time.sleep(0.05)
+        except BaseException:
+            # Ctrl-C / SystemExit in the Director: the CLI has its own session on macOS/Linux, so the terminal's
+            # SIGINT no longer reaches it. Take its tree down before propagating.
+            with _ACTIVE_LOCK:
+                _ACTIVE.pop(pid, None)
+            cls.kill_process_tree(pid)
+            try:
+                process.wait(timeout=2.0)
+            except Exception:
+                pass
+            raise
 
         duration_sec = round(time.time() - start_time, 3)
         with _ACTIVE_LOCK:
@@ -373,3 +392,8 @@ class ProcessTreeRunner:
             pid=pid,
             timeout_reason=None
         )
+
+
+if os.name != "nt":
+    # POSIX CLIs live in their own session, so nothing else stops them when the Director exits normally.
+    atexit.register(ProcessTreeRunner.kill_active)
