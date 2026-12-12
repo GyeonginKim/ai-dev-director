@@ -13,20 +13,51 @@ from core.autopilot import required_output_path as autopilot_output
 from schemas.builder_result import BuilderResultSchema
 
 
-def portable_rel(root: Path, path: Path) -> str:
-    """Repo-relative POSIX path of a worktree file, spelled in NFC when that names the very same file.
-    macOS lists Hangul names as stored (often NFD) while the ORDER, the model and git speak NFC; a name that only
-    differs by normalization would otherwise miss `required_outputs`, the ORDER text and the duplicate check.
-    The identity test keeps Linux honest: a genuinely distinct NFD-named file is left as it is."""
-    rel = path.relative_to(root).as_posix()
-    composed = unicodedata.normalize('NFC', rel)
+def _nfc(text: str) -> str:
+    return unicodedata.normalize('NFC', text)
+
+
+def canonical_rel(root: Path, rel: str) -> str:
+    """`rel` spelled in NFC when that names the very same existing file under `root`, else unchanged.
+    macOS lists Hangul names as stored (often NFD) while the ORDER, the model and git speak NFC. The identity test
+    keeps Linux honest: there an NFC and an NFD name are different files and stay as they are."""
+    composed = _nfc(rel)
     if composed != rel:
         try:
-            if os.path.samefile(root / composed, path):
+            if os.path.samefile(Path(root) / composed, Path(root) / rel):
                 return composed
         except OSError:
             pass
     return rel
+
+
+def portable_rel(root: Path, path: Path) -> str:
+    return canonical_rel(root, path.relative_to(root).as_posix())
+
+
+_NORMALIZATION_PROBES = {}
+
+
+def ignores_normalization(directory: Path) -> bool:
+    """True when the file system under `directory` treats NFC and NFD spellings as one name (macOS APFS/HFS+).
+    Probed once per device with a throw-away folder next to the worktree, never inside it."""
+    directory = Path(directory)
+    try:
+        anchor = directory if directory.exists() else directory.parent
+        device = os.stat(anchor).st_dev
+        if device not in _NORMALIZATION_PROBES:
+            probe = Path(tempfile.mkdtemp(prefix='.nfprobe-', dir=anchor.parent if anchor.parent.exists() else anchor))
+            try:
+                decomposed = probe / unicodedata.normalize('NFD', '한')
+                decomposed.mkdir()
+                _NORMALIZATION_PROBES[device] = (probe / _nfc('한')).exists()
+            finally:
+                for child in probe.iterdir():
+                    child.rmdir()
+                probe.rmdir()
+        return _NORMALIZATION_PROBES[device]
+    except OSError:
+        return False
 
 
 class ProposalBuilder(AntigravityBuilder):
@@ -136,8 +167,9 @@ class ProposalBuilder(AntigravityBuilder):
         # file a milestone had to edit), ranked: required outputs, then files the ORDER/repair notes name, then the
         # rest smallest first. An oversized prompt is its own failure (empty responses, 600 s timeouts), so what does
         # not fit is listed by path only and the Builder is told not to rewrite it.
-        order_text = unicodedata.normalize('NFC', '\n'.join([order.goal, order.context or '', *order.acceptance_criteria]))
-        wanted = {p for p in (autopilot_output(r) for r in order.required_outputs) if p}
+        order_text = '\n'.join([order.goal, order.context or '', *order.acceptance_criteria])
+        order_text += '\n' + _nfc(order_text)          # a name may be written composed or decomposed
+        wanted = {canonical_rel(root, p) for p in (autopilot_output(r) for r in order.required_outputs) if p}
 
         def rank(item):
             rel, path = item
@@ -233,7 +265,13 @@ class ProposalBuilder(AntigravityBuilder):
         """Full-file proposals and exact search/replace edits -> {path: new content}. Nothing is written here; any
         denied path, duplicate, or edit anchor that is missing or ambiguous rejects the whole batch."""
         root = Path(root)
-        new_contents, seen = {}, set()
+        new_contents, seen, spelled = {}, set(), {}
+        fold = _nfc if ignores_normalization(root) else (lambda text: text)
+
+        def one_name(rel):
+            """The first spelling used for a file; an NFC and an NFD alias of one file share it where the file system
+            cannot tell them apart, so neither a duplicate full file nor an earlier edit is lost."""
+            return spelled.setdefault(fold(rel), rel)
 
         def allowed(rel):
             ok, reason = SafetyPolicy.check_pre_tool_file_write(rel, str(root), order.allowed_paths, order.protected_paths)
@@ -241,16 +279,17 @@ class ProposalBuilder(AntigravityBuilder):
                 raise ValueError('Proposed path denied: ' + reason)
         for item in files:
             rel, content = item.get('path'), item.get('content')
-            if not isinstance(rel, str) or not isinstance(content, str) or len(content) > 300_000 or unicodedata.normalize('NFC', rel).casefold() in seen:
+            if not isinstance(rel, str) or not isinstance(content, str) or len(content) > 300_000 or fold(rel).casefold() in seen:
                 raise ValueError('Invalid/duplicate proposed file')
-            seen.add(unicodedata.normalize('NFC', rel).casefold())
+            seen.add(fold(rel).casefold())
             allowed(rel)
-            new_contents[rel] = content
+            new_contents[one_name(rel)] = content
         for edit in edits:
             rel, old, new = edit.get('path'), edit.get('old'), edit.get('new')
             if not isinstance(rel, str) or not isinstance(old, str) or not old or not isinstance(new, str):
                 raise ValueError('Invalid edit: path, non-empty old and new text are required')
             allowed(rel)
+            rel = one_name(rel)
             if rel not in new_contents:
                 target = root / rel
                 if not target.is_file():

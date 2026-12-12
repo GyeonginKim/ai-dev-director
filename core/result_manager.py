@@ -13,6 +13,7 @@ import json
 import hashlib
 import shutil
 import subprocess
+import tempfile
 import threading
 import unicodedata
 from datetime import datetime
@@ -45,19 +46,24 @@ def _git(args: List[str], cwd: str) -> Tuple[int, str, str]:
     return r.returncode, r.stdout, r.stderr
 
 
-def nfc(text: str) -> str:
-    """Unicode NFC. macOS file systems are normalization-insensitive and Finder / osascript hand back decomposed (NFD)
-    Hangul while a browser or IME sends composed (NFC): the same file or folder then compares unequal as a string."""
-    return unicodedata.normalize("NFC", text)
-
-
 def canonical_path_key(path: str) -> str:
-    """Identity of a folder for per-project locks and matching: resolved, NFC, case-folded (macOS and Windows are
-    case-insensitive; folding on a case-sensitive file system only makes the lock stricter)."""
+    """Identity of a folder for per-project locks and matching: resolved and case-folded, and spelled in NFC only
+    when the file system itself says the NFC spelling is this very folder. macOS file systems ignore normalization
+    and Finder / osascript hand back decomposed (NFD) Hangul while a browser or IME sends composed (NFC), so one
+    folder has two spellings there. On a normalization-sensitive file system (Linux) NFC and NFD are two different
+    folders and keep two keys."""
     try:
-        return nfc(str(Path(path).resolve())).lower()
+        resolved = str(Path(path).resolve())
     except Exception:
-        return nfc(str(path)).lower()
+        return str(path).lower()
+    composed = unicodedata.normalize("NFC", resolved)
+    if composed != resolved:
+        try:
+            if os.path.samestat(os.stat(resolved), os.stat(composed)):
+                resolved = composed
+        except OSError:
+            pass
+    return resolved.lower()
 
 
 def is_same_or_inside(path, root) -> bool:
@@ -357,24 +363,27 @@ class ResultManager:
     @staticmethod
     def _open(path: str) -> Dict[str, Any]:
         argv = ["explorer.exe", path] if os.name == "nt" else (["open", path] if sys.platform == "darwin" else ["xdg-open", path])
-        try:
-            proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)   # argv, shell=False
-        except OSError as exc:
-            return {"status": "refused", "reason": f"file manager unavailable: {exc}"}
-        if proc is None:
-            return {"status": "ok", "path": path}
-        if sys.platform == "darwin" and os.name != "nt":
-            # macOS `open` returns at once and its exit code says whether Finder could open the folder.
+        # stderr goes to a file, never a pipe: a chatty opener must not block on a pipe nobody drains.
+        with tempfile.TemporaryFile() as err:
             try:
-                _, err = proc.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                threading.Thread(target=proc.wait, daemon=True).start()
+                proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=err)   # argv, shell=False
+            except OSError as exc:
+                return {"status": "refused", "reason": f"file manager unavailable: {exc}"}
+            if proc is None:
                 return {"status": "ok", "path": path}
-            if proc.returncode:
-                return {"status": "refused", "reason": f"file manager failed: {(err or b'').decode('utf-8', 'replace').strip()[:200]}"}
-        else:
-            # explorer.exe exits non-zero on success; reap the child so it does not linger as a zombie on POSIX.
-            threading.Thread(target=proc.wait, daemon=True).start()
+            if sys.platform == "darwin" and os.name != "nt":
+                # macOS `open` returns at once and its exit code says whether Finder could open the folder.
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    threading.Thread(target=proc.wait, daemon=True).start()
+                    return {"status": "ok", "path": path}
+                if proc.returncode:
+                    err.seek(0)
+                    return {"status": "refused", "reason": f"file manager failed: {err.read().decode('utf-8', 'replace').strip()[:200]}"}
+                return {"status": "ok", "path": path}
+        # explorer.exe exits non-zero on success; reap the child so it does not linger as a zombie on POSIX.
+        threading.Thread(target=proc.wait, daemon=True).start()
         return {"status": "ok", "path": path}
 
     # ------------------------------------------------------------------ preconditions + manifest
@@ -639,7 +648,7 @@ class ResultManager:
                 for rec in out.split("\0"):
                     if "\t" in rec:
                         meta, rel = rec.split("\t", 1)
-                        origin_blobs[nfc(rel.replace("\\", "/"))] = meta.split()[2]
+                        origin_blobs[rel.replace("\\", "/")] = meta.split()[2]
         rc1, tracked, _ = _git(["ls-files", "-z"], str(wt_root))
         rc2, others, _ = _git(["ls-files", "--others", "--exclude-standard", "-z"], str(wt_root))
         if rc1 or rc2:
@@ -663,7 +672,7 @@ class ResultManager:
         manifest, unchanged = [], 0
         for rel in candidates:
             src, dst = wt_root / rel, proj_root / rel
-            src_blob, dst_blob, origin_blob = src_ids.get(rel), dst_ids.get(rel), origin_blobs.get(nfc(rel))
+            src_blob, dst_blob, origin_blob = src_ids.get(rel), dst_ids.get(rel), origin_blobs.get(rel)
             if dst_blob is not None:
                 if dst_blob == src_blob or src_blob == origin_blob:
                     unchanged += 1; continue                 # same already, or the AIs left it alone (user's version stays)
@@ -676,7 +685,7 @@ class ResultManager:
                 kind = "A"
             data = src.read_bytes()
             manifest.append({"path": rel, "type": kind, "source": str(src), "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
-        present = {nfc(rel) for rel in candidates}
+        present = set(candidates)
         deleted = [rel for rel in origin_blobs if rel not in present and (proj_root / rel).exists()
                    and not SafetyPolicy.is_control_plane_path(rel)]
         return {"ok": True, "blocks": [], "manifest": manifest, "conflicts": conflicts, "deleted": deleted,

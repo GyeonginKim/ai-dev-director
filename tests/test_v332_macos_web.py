@@ -12,7 +12,8 @@ import unicodedata
 import pytest
 
 import dashboard_server as ds
-from agents.proposal_builder import ProposalBuilder, portable_rel
+from agents import proposal_builder as pb
+from agents.proposal_builder import ProposalBuilder, canonical_rel, portable_rel
 from core import result_manager as rm
 from schemas.order import OrderSchema
 
@@ -38,11 +39,21 @@ def _fs_ignores_normalization(tmp_path) -> bool:
     return (tmp_path / ("n" + NFC)).exists()
 
 
-def test_composed_and_decomposed_hangul_are_one_project_key(tmp_path):
-    assert NFC != NFD
+def test_composed_and_decomposed_hangul_are_one_project_key_where_the_fs_says_so(tmp_path):
+    if not _fs_ignores_normalization(tmp_path):
+        pytest.skip("normalization-sensitive file system: NFC and NFD are two folders")
+    (tmp_path / NFD).mkdir()
     for key in (rm.canonical_path_key, rm._project_key, ds._project_key):
         assert key(str(tmp_path / NFC)) == key(str(tmp_path / NFD))
     assert rm.canonical_path_key(str(tmp_path / "Proj")) == rm.canonical_path_key(str(tmp_path / "proj"))
+
+
+def test_distinct_nfc_and_nfd_folders_keep_distinct_keys(tmp_path):
+    if _fs_ignores_normalization(tmp_path):
+        pytest.skip("normalization-insensitive file system: one folder, two spellings")
+    (tmp_path / NFC).mkdir()
+    (tmp_path / NFD).mkdir()
+    assert rm.canonical_path_key(str(tmp_path / NFC)) != rm.canonical_path_key(str(tmp_path / NFD))
 
 
 def test_same_or_inside_follows_identity_not_spelling(tmp_path):
@@ -95,47 +106,93 @@ def test_portable_rel_keeps_a_distinct_decomposed_file_distinct(tmp_path):
     assert portable_rel(tmp_path, decomposed) == NFD + ".md"
 
 
-def test_proposal_rejects_composed_and_decomposed_duplicates_of_one_file(tmp_path):
-    order = OrderSchema(goal="g", allowed_paths=["docs/**"])
+def _order():
+    return OrderSchema(goal="g", allowed_paths=["docs/**"])
+
+
+def test_proposal_rejects_composed_and_decomposed_duplicates_where_they_are_one_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(pb, "ignores_normalization", lambda directory: True)
     files = [{"path": "docs/" + NFC + ".md", "content": "a"}, {"path": "docs/" + NFD + ".md", "content": "b"}]
     with pytest.raises(ValueError, match="duplicate"):
-        ProposalBuilder.resolve_changes(files, [], tmp_path, order)
+        ProposalBuilder.resolve_changes(files, [], tmp_path, _order())
+
+
+def test_proposal_keeps_composed_and_decomposed_files_apart_where_they_differ(tmp_path, monkeypatch):
+    monkeypatch.setattr(pb, "ignores_normalization", lambda directory: False)
+    files = [{"path": "docs/" + NFC + ".md", "content": "a"}, {"path": "docs/" + NFD + ".md", "content": "b"}]
+    assert len(ProposalBuilder.resolve_changes(files, [], tmp_path, _order())) == 2
+
+
+def test_an_edit_through_the_other_spelling_lands_on_the_same_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(pb, "ignores_normalization", lambda directory: True)
+    files = [{"path": "docs/" + NFC + ".md", "content": "one two"}]
+    edits = [{"path": "docs/" + NFD + ".md", "old": "one", "new": "1"}, {"path": "docs/" + NFC + ".md", "old": "two", "new": "2"}]
+    out = ProposalBuilder.resolve_changes(files, edits, tmp_path, _order())
+    assert out == {"docs/" + NFC + ".md": "1 2"}
+
+
+def test_probe_matches_the_real_file_system(tmp_path):
+    assert pb.ignores_normalization(tmp_path / "work") == _fs_ignores_normalization(tmp_path)
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".nfprobe")]
+
+
+def test_canonical_rel_names_a_required_output_like_the_listed_file(tmp_path):
+    if not _fs_ignores_normalization(tmp_path):
+        pytest.skip("normalization-sensitive file system")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / (unicodedata.normalize("NFD", "기획서") + ".md")).write_text("x", encoding="utf-8")
+    nfd_rel = "docs/" + unicodedata.normalize("NFD", "기획서") + ".md"
+    assert canonical_rel(tmp_path, nfd_rel) == "docs/" + unicodedata.normalize("NFC", "기획서") + ".md"
+    assert canonical_rel(tmp_path, "docs/missing.md") == "docs/missing.md"
 
 
 class _Proc:
-    def __init__(self, returncode=0, err=b"", timeout=False):
-        self.returncode, self._err, self._timeout, self.waited = returncode, err, timeout, False
+    def __init__(self, returncode=0, timeout=False):
+        self.returncode, self._timeout = returncode, timeout
 
-    def communicate(self, timeout=None):
-        if self._timeout:
+    def wait(self, timeout=None):
+        if self._timeout and timeout is not None:
             raise subprocess.TimeoutExpired("open", timeout)
-        return b"", self._err
-
-    def wait(self):
-        self.waited = True
+        return self.returncode
 
 
-def _as_macos(monkeypatch, proc):
+def _as_macos(monkeypatch, proc, stderr_text=b""):
     monkeypatch.setattr(rm.os, "name", "posix")
     monkeypatch.setattr(rm.sys, "platform", "darwin")
     seen = []
-    monkeypatch.setattr(rm.subprocess, "Popen", lambda argv, *a, **k: seen.append(argv) or proc)
+
+    def popen(argv, *a, **k):
+        seen.append((argv, k))
+        assert k["stderr"] is not subprocess.PIPE, "a pipe nobody drains blocks a chatty opener"
+        k["stderr"].write(stderr_text)
+        k["stderr"].flush()
+        return proc
+    monkeypatch.setattr(rm.subprocess, "Popen", popen)
     return seen
 
 
 def test_finder_failure_is_reported_not_swallowed(monkeypatch, tmp_path):
-    seen = _as_macos(monkeypatch, _Proc(1, b"The file does not exist."))
+    seen = _as_macos(monkeypatch, _Proc(1), b"The file does not exist.")
     out = rm.ResultManager._open(str(tmp_path))
-    assert seen == [["open", str(tmp_path)]]
+    assert seen[0][0] == ["open", str(tmp_path)]
     assert out["status"] == "refused" and "does not exist" in out["reason"]
 
 
 def test_finder_success_and_slow_finder_are_ok(monkeypatch, tmp_path):
     _as_macos(monkeypatch, _Proc(0))
     assert rm.ResultManager._open(str(tmp_path)) == {"status": "ok", "path": str(tmp_path)}
-    slow = _Proc(timeout=True)
-    _as_macos(monkeypatch, slow)
+    _as_macos(monkeypatch, _Proc(timeout=True))
     assert rm.ResultManager._open(str(tmp_path))["status"] == "ok"
+
+
+def test_a_chatty_opener_cannot_block_the_api(tmp_path):
+    """Real child, 1 MiB on stderr: with an undrained pipe it would hang; with a file it ends."""
+    chatty = tmp_path / "chatty.py"
+    chatty.write_text("import sys; sys.stderr.write('x' * (1 << 20))", encoding="utf-8")
+    import tempfile
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen([sys.executable, str(chatty)], stdout=subprocess.DEVNULL, stderr=err)
+        assert proc.wait(timeout=20) == 0
 
 
 def test_windows_explorer_nonzero_exit_is_not_a_failure(monkeypatch, tmp_path):
