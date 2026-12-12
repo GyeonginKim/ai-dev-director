@@ -229,3 +229,72 @@ def test_dashboard_restarts_on_its_port_right_after_stopping(isolate_provider_db
         first.server_close()
     again = ds.DashboardServer(("127.0.0.1", port), ds.DashboardHandler)
     again.server_close()
+
+
+# ------------------------------------------------------------------ tree_manifest: one Hangul file, two git spellings
+
+def _nfd_project(tmp_path):
+    from tests.test_v312_delivery import git
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    git(proj, "init", "-q"); git(proj, "config", "user.email", "t@t"); git(proj, "config", "user.name", "t")
+    name = unicodedata.normalize("NFD", "기획서") + ".md"
+    (proj / name).write_text("original\n", encoding="utf-8")
+    git(proj, "-c", "core.precomposeunicode=false", "add", "-A")
+    git(proj, "commit", "-qm", "base")
+    return proj, name
+
+
+def test_the_same_file_in_two_git_spellings_is_one_change_not_a_conflict(tmp_path):
+    """macOS: git lists the tracked NFD name and the untracked NFC name of one physical file; the user never touched it."""
+    if not _fs_ignores_normalization(tmp_path):
+        pytest.skip("normalization-sensitive file system: NFC and NFD are different files")
+    from core.bootstrap import snapshot
+    from tests.test_v312_delivery import RUNS, fake_run
+    import shutil
+    proj, name = _nfd_project(tmp_path)
+    rid = "RUN-TEST-NFD1"
+    try:
+        wt = fake_run(proj, rid, snapshot(str(proj)))
+        (wt / name).write_text("changed by the AIs\n", encoding="utf-8")
+        tree = rm.ResultManager().tree_manifest(rid)
+        assert tree["conflicts"] == [] and tree["ok"], tree
+        assert [(m["type"], m["path"]) for m in tree["manifest"]] == [("M", unicodedata.normalize("NFC", name))]
+        assert tree["deleted"] == []
+    finally:
+        shutil.rmtree(RUNS / rid, ignore_errors=True)
+
+
+def test_an_opener_that_writes_a_megabyte_does_not_block_the_real_open(tmp_path, monkeypatch):
+    """The real ResultManager._open with a chatty fake opener on PATH (an undrained stderr pipe would hang it)."""
+    if os.name == "nt":
+        pytest.skip("POSIX opener")
+    import threading
+    opener = tmp_path / "bin" / "xdg-open"
+    opener.parent.mkdir()
+    opener.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.write('x' * (1 << 20))\n", encoding="utf-8")
+    opener.chmod(0o755)
+    monkeypatch.setenv("PATH", str(opener.parent) + os.pathsep + os.environ.get("PATH", ""))
+    monkeypatch.setattr(rm.os, "name", "posix")
+    monkeypatch.setattr(rm.sys, "platform", "linux")
+    result = {}
+    worker = threading.Thread(target=lambda: result.update(rm.ResultManager._open(str(tmp_path))), daemon=True)
+    worker.start()
+    worker.join(30)
+    assert not worker.is_alive() and result["status"] == "ok"
+
+
+def test_probe_works_when_the_parent_of_the_worktree_is_read_only(tmp_path, monkeypatch):
+    if os.name == "nt" or os.geteuid() == 0:
+        pytest.skip("permissions not enforced")
+    parent = tmp_path / "wts"
+    work = parent / "run"
+    work.mkdir(parents=True)
+    expected = _fs_ignores_normalization(tmp_path)
+    monkeypatch.setattr(pb, "_NORMALIZATION_PROBES", {})
+    parent.chmod(0o555)
+    try:
+        assert pb.ignores_normalization(work) == expected
+    finally:
+        parent.chmod(0o755)
+    assert not [p for p in work.iterdir() if p.name.startswith(".nfprobe")]

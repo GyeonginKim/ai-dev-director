@@ -66,6 +66,20 @@ def canonical_path_key(path: str) -> str:
     return resolved.lower()
 
 
+def canonical_rel(root, rel: str) -> str:
+    """`rel` spelled in NFC when that names the very same existing file under `root`, else unchanged.
+    On macOS git can list one Hangul file twice (tracked as NFD, untracked as NFC) and the model and the ORDER speak
+    NFC. The identity test keeps Linux honest: there an NFC and an NFD name are different files and stay apart."""
+    composed = unicodedata.normalize("NFC", rel)
+    if composed != rel:
+        try:
+            if os.path.samefile(Path(root) / composed, Path(root) / rel):
+                return composed
+        except OSError:
+            pass
+    return rel
+
+
 def is_same_or_inside(path, root) -> bool:
     """True when `path` is `root` or lies inside it, judged by the file system's own identity (inode), so a different
     spelling of the same folder (letter case on macOS/Windows, NFC vs NFD Hangul) cannot slip past a guard."""
@@ -641,6 +655,12 @@ class ResultManager:
         wt, proj = run.get("worktree_path") or "", run.get("project_path") or ""
         wt_root, proj_root = Path(wt).resolve(), Path(proj).resolve()
         origin = self.origin_ref(run_id)
+        spelled: Dict[str, str] = {}
+
+        def canon(rel: str) -> str:
+            if rel not in spelled:
+                spelled[rel] = next((c for c in (canonical_rel(r, rel) for r in (wt_root, proj_root)) if c != rel), rel)
+            return spelled[rel]
         origin_blobs: Dict[str, str] = {}
         if origin:
             rc, out, _ = _git(["ls-tree", "-r", "-z", origin], str(proj_root))
@@ -648,14 +668,13 @@ class ResultManager:
                 for rec in out.split("\0"):
                     if "\t" in rec:
                         meta, rel = rec.split("\t", 1)
-                        origin_blobs[rel.replace("\\", "/")] = meta.split()[2]
+                        origin_blobs[canon(rel.replace("\\", "/"))] = meta.split()[2]
         rc1, tracked, _ = _git(["ls-files", "-z"], str(wt_root))
         rc2, others, _ = _git(["ls-files", "--others", "--exclude-standard", "-z"], str(wt_root))
         if rc1 or rc2:
             return {"ok": False, "blocks": ["cannot list worktree files"], "manifest": [], "conflicts": [], "deleted": []}
         candidates, conflicts = [], []
-        for rel in dict.fromkeys(filter(None, tracked.split("\0") + others.split("\0"))):
-            rel = rel.replace("\\", "/")
+        for rel in dict.fromkeys(canon(r.replace("\\", "/")) for r in filter(None, tracked.split("\0") + others.split("\0"))):
             if SafetyPolicy.is_control_plane_path(rel) or rel.startswith(".director_worktrees/"):
                 continue
             if self.is_generated_path(rel):

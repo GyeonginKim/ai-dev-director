@@ -9,26 +9,13 @@ from agents.antigravity_builder import AntigravityBuilder
 from core.bootstrap import prepare_project
 from core.research_runner import TriadResearchRunner, ResearchProviderCallError
 from core.safety import SafetyPolicy
+from core.result_manager import canonical_rel
 from core.autopilot import required_output_path as autopilot_output
 from schemas.builder_result import BuilderResultSchema
 
 
 def _nfc(text: str) -> str:
     return unicodedata.normalize('NFC', text)
-
-
-def canonical_rel(root: Path, rel: str) -> str:
-    """`rel` spelled in NFC when that names the very same existing file under `root`, else unchanged.
-    macOS lists Hangul names as stored (often NFD) while the ORDER, the model and git speak NFC. The identity test
-    keeps Linux honest: there an NFC and an NFD name are different files and stay as they are."""
-    composed = _nfc(rel)
-    if composed != rel:
-        try:
-            if os.path.samefile(Path(root) / composed, Path(root) / rel):
-                return composed
-        except OSError:
-            pass
-    return rel
 
 
 def portable_rel(root: Path, path: Path) -> str:
@@ -40,24 +27,31 @@ _NORMALIZATION_PROBES = {}
 
 def ignores_normalization(directory: Path) -> bool:
     """True when the file system under `directory` treats NFC and NFD spellings as one name (macOS APFS/HFS+).
-    Probed once per device with a throw-away folder next to the worktree, never inside it."""
+    Probed once per device with a throw-away folder: next to the worktree, or inside it when its parent is read-only.
+    A probe that cannot be made anywhere is not cached and answers False (names stay as spelled)."""
     directory = Path(directory)
     try:
         anchor = directory if directory.exists() else directory.parent
         device = os.stat(anchor).st_dev
-        if device not in _NORMALIZATION_PROBES:
-            probe = Path(tempfile.mkdtemp(prefix='.nfprobe-', dir=anchor.parent if anchor.parent.exists() else anchor))
+    except OSError:
+        return False
+    if device not in _NORMALIZATION_PROBES:
+        for parent in (anchor.parent, anchor):
             try:
-                decomposed = probe / unicodedata.normalize('NFD', '한')
-                decomposed.mkdir()
+                probe = Path(tempfile.mkdtemp(prefix='.nfprobe-', dir=parent))
+            except OSError:
+                continue
+            try:
+                (probe / unicodedata.normalize('NFD', '한')).mkdir()
                 _NORMALIZATION_PROBES[device] = (probe / _nfc('한')).exists()
+            except OSError:
+                continue
             finally:
                 for child in probe.iterdir():
                     child.rmdir()
                 probe.rmdir()
-        return _NORMALIZATION_PROBES[device]
-    except OSError:
-        return False
+            break
+    return _NORMALIZATION_PROBES.get(device, False)
 
 
 class ProposalBuilder(AntigravityBuilder):
