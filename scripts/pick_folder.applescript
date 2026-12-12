@@ -1,6 +1,6 @@
 on run argv
     set initialFolder to missing value
-    if item 1 of argv is not "" then
+    if (count of argv) > 0 and item 1 of argv is not "" then
         try
             set initialFolder to (POSIX file (item 1 of argv)) as alias
         end try

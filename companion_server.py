@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -42,8 +43,20 @@ def token_file() -> Path:
     return path
 
 
+def companion_port(config: dict = None) -> int:
+    """companion.json port; AI_DEV_COMPANION_PORT overrides it so a second checkout can run beside the first."""
+    if config is None:
+        config = json.loads((ROOT / 'companion.json').read_text(encoding='utf-8'))
+    override = os.environ.get('AI_DEV_COMPANION_PORT', '').strip()
+    if override:
+        if not override.isdigit() or not 0 <= int(override) <= 65535:
+            raise SystemExit('AI_DEV_COMPANION_PORT must be a port number (0-65535): ' + override)
+        return int(override)
+    return int(config.get('port', 8081))
+
+
 def login_url() -> str:
-    port = json.loads((ROOT / 'companion.json').read_text(encoding='utf-8')).get('port', 8081)
+    port = companion_port()
     return 'http://127.0.0.1:' + str(port) + '/?token=' + token_file().read_text(encoding='utf-8').strip()
 
 
@@ -64,13 +77,15 @@ def pick_folder(initial: str = "", timeout: int = 300) -> dict:
             command = [sys.executable, str(ROOT / "scripts" / "pick_folder.py"), initial]
         out = subprocess.run(command, capture_output=True, timeout=timeout)
         if out.returncode != 0:
+            logging.getLogger('director.companion').warning(
+                'folder picker failed (%s): %s', out.returncode, out.stderr.decode('utf-8', 'replace').strip()[:300])
             return {"error": "폴더 선택 창을 열지 못했습니다."}
         if mac:
             return {"path": out.stdout.decode("utf-8").removesuffix("\n")}
         return {"path": str(json.loads(out.stdout.decode("ascii") or "{}").get("path", ""))}
     except subprocess.TimeoutExpired:
         return {"error": "폴더 선택 시간이 초과됐습니다."}
-    except (OSError, ValueError):
+    except (OSError, ValueError):   # includes a missing osascript/python and undecodable output
         return {"error": "폴더 선택 창을 열지 못했습니다."}
     finally:
         _PICK_LOCK.release()
@@ -357,13 +372,19 @@ class CompanionServer(d.DashboardServer):
 def run():
     config = json.loads((ROOT / 'companion.json').read_text(encoding='utf-8'))
     d._ensure_schema()
-    server = CompanionServer(('127.0.0.1', config.get('port', 8081)), CompanionHandler)
+    server = CompanionServer(('127.0.0.1', companion_port(config)), CompanionHandler)
     server.bridge_token = token_file().read_text(encoding='utf-8').strip()
     server.bridge = SolomonBridge(d, config.get('allowed_projects', []))
     if (d.load_config().get('autonomy') or {}).get('resume_on_start'):
-        import threading
         threading.Thread(target=d.resume_interrupted_missions, name='director-mission-resume', daemon=True).start()
     server.stopping = False
+
+    def _terminate(signum, frame):
+        # stop-companion sends SIGTERM: leave serve_forever() so server_close() and the stop line run.
+        # shutdown() blocks until serve_forever exits, so it must not run on this (the serving) thread.
+        server.stopping = True
+        threading.Thread(target=server.shutdown, name='director-sigterm', daemon=True).start()
+    signal.signal(signal.SIGTERM, _terminate)
     print('AI DEV × SOLOMON http://127.0.0.1:' + str(server.server_address[1]), flush=True)
     try:
         server.serve_forever()

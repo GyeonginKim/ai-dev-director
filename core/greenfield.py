@@ -27,6 +27,10 @@ _IGNORED_PARTS = {
     ".git", ".director_worktrees", "__pycache__", ".pytest_cache",
     ".mypy_cache", ".ruff_cache", "node_modules", ".venv", "venv",
 }
+# What macOS itself writes into any folder Finder has shown (and onto non-APFS volumes). They are not project
+# content: counting them made a freshly created, empty project folder "unclassified" and therefore EXISTING.
+_OS_METADATA_DIRS = {".AppleDouble", ".Spotlight-V100", ".Trashes", ".fseventsd", ".TemporaryItems",
+                     ".DocumentRevisions-V100"}
 _BENIGN_ROOT_FILES = {
     ".gitignore", ".gitattributes", ".editorconfig", "license", "license.md",
     "license.txt", "readme", "readme.md", "readme.txt",
@@ -50,6 +54,15 @@ def _is_within(root: Path, candidate: Path) -> bool:
         return os.path.commonpath([str(root), str(candidate)]) == str(root)
     except (OSError, ValueError):
         return False
+
+
+def _is_os_metadata(path: Path) -> bool:
+    """macOS Finder/AppleDouble files. '._x' counts only next to its real 'x', so a stray '._x' stays unclassified."""
+    if path.is_symlink() or not path.is_file():      # a link is never metadata: the symlink safety check must see it
+        return False
+    if path.name == ".DS_Store":
+        return True
+    return path.name.startswith("._") and len(path.name) > 2 and path.with_name(path.name[2:]).exists()
 
 
 def _is_test_path(relative: Path) -> bool:
@@ -79,7 +92,9 @@ def _inventory(project: Path) -> Dict[str, List[str]]:
         except ValueError:
             unsafe_entries.append(str(path))
             continue
-        if any(part in _IGNORED_PARTS for part in relative.parts):
+        if any(part in _IGNORED_PARTS or part in _OS_METADATA_DIRS for part in relative.parts):
+            continue
+        if _is_os_metadata(path):
             continue
         rel = relative.as_posix()
         try:
