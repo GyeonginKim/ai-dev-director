@@ -18,7 +18,10 @@ Why the group kill: a grandchild whose parent already exited is re-parented to l
 `_kill_posix_group` only signals a group that the pid itself leads and never the Director's own group.
 Side effect of the new session: a Ctrl-C in the terminal no longer reaches a running CLI directly, so the Director
 does it: `_run_process` kills the CLI's tree when its wait loop is left by any exception (KeyboardInterrupt,
-SystemExit), and an `atexit` hook runs `kill_active` for runs on other threads (dashboard). `kill_active` and the run
+SystemExit), the same cleanup runs when Ctrl-C hits while a large prompt is still being written to stdin, an `atexit` hook runs
+`kill_active` for runs on other threads (dashboard), and SIGTERM/SIGHUP handlers (installed once, main thread only,
+only where the signal still has its default action; an application's own handler is never replaced) kill the active
+CLIs and then die by the same signal. Windows installs none of this. `kill_active` and the run
 thread may race; the descendant snapshot is therefore killed even when the leader was already reaped, which also
 covers a grandchild that started its own session (`killpg` does not reach it).
 

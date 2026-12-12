@@ -1,7 +1,8 @@
 """macOS (darwin/arm64) runtime branches: process-tree kill, CLI discovery, PATH and verification command parsing.
 
 Every platform branch is exercised on any OS (os.name is patched where the branch is Windows-only); the tests that
-need real POSIX process groups are skipped on Windows. Each test fails on the code before this change.
+need real POSIX sessions, process groups or signals are skipped on Windows. Tests that pin new behaviour fail on the
+code before this change; the Windows cases pin behaviour that was already there and must keep passing.
 """
 import os
 import signal
@@ -125,9 +126,9 @@ def test_a_grandchild_in_its_own_session_dies_even_if_the_leader_is_reaped_first
         leader.stdout.close()
 
 
-@posix_only
-def test_sigint_to_the_director_takes_the_cli_down_with_it(tmp_path):
-    """The CLI has its own session, so the terminal's Ctrl-C does not reach it any more; the Director must."""
+def _director_with_cli(tmp_path, run_kwargs=""):
+    """A Director process (own session) that runs a sleeping CLI through ProcessTreeRunner.run; returns
+    (director Popen, cli pid) once the CLI is up and the Director is in its wait loop."""
     pid_file = tmp_path / "cli.pid"
     cli_code = f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
     driver = tmp_path / "driver.py"
@@ -135,25 +136,89 @@ def test_sigint_to_the_director_takes_the_cli_down_with_it(tmp_path):
         "import sys\n"
         f"sys.path.insert(0, {str(Path(__file__).resolve().parent.parent)!r})\n"
         "from core.process_runner import ProcessTreeRunner\n"
-        f"ProcessTreeRunner.run([sys.executable, '-c', {cli_code!r}], timeout=120)\n", encoding="utf-8")
+        f"ProcessTreeRunner.run([sys.executable, '-c', {cli_code!r}], timeout=120{run_kwargs})\n", encoding="utf-8")
     director = subprocess.Popen([sys.executable, str(driver)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
-    cli_pid = None
+    assert _wait(lambda: pid_file.exists() and pid_file.read_text().isdigit(), 20), "CLI never started"
+    time.sleep(0.3)
+    return director, int(pid_file.read_text())
+
+
+@posix_only
+@pytest.mark.parametrize("sig_name,run_kwargs", [
+    ("SIGINT", ""),
+    ("SIGTERM", ""),
+    ("SIGHUP", ""),
+    ("SIGINT", ", stdin_data='x' * 30_000_000"),      # the CLI never reads stdin: the Director is stuck writing it
+    ("SIGTERM", ", stdin_data='x' * 30_000_000"),
+])
+def test_a_signal_to_the_director_takes_the_cli_down_with_it(tmp_path, sig_name, run_kwargs):
+    """The CLI has its own session, so neither the terminal's Ctrl-C nor a SIGTERM/SIGHUP to the Director reaches it;
+    the Director must take it down itself."""
+    director, cli_pid = _director_with_cli(tmp_path, run_kwargs)
     try:
-        assert _wait(lambda: pid_file.exists() and pid_file.read_text().isdigit(), 20), "CLI never started"
-        cli_pid = int(pid_file.read_text())
-        time.sleep(0.3)                                    # the Director is now inside its wait loop
-        director.send_signal(signal.SIGINT)
+        director.send_signal(getattr(signal, sig_name))
         director.wait(timeout=15)
-        assert _wait(lambda: pr.ProcessTreeRunner._is_gone(cli_pid)), "CLI outlived the interrupted Director"
+        assert _wait(lambda: pr.ProcessTreeRunner._is_gone(cli_pid)), f"CLI outlived the {sig_name}'d Director"
     finally:
         director.kill()
         director.wait()
-        if cli_pid and psutil.pid_exists(cli_pid):
+        if psutil.pid_exists(cli_pid):
             try:
                 psutil.Process(cli_pid).kill()
             except psutil.Error:
                 pass
+
+
+def test_ctrl_c_while_writing_stdin_kills_the_cli_even_if_the_caller_keeps_running(monkeypatch):
+    """The caller handles KeyboardInterrupt and goes on, so neither process exit nor atexit cleans up after it."""
+    real_popen = subprocess.Popen
+    spawned = []
+
+    class Interrupted:
+        def write(self, data):
+            raise KeyboardInterrupt
+
+    def popen(*a, **k):
+        proc = real_popen(*a, **k)
+        proc.stdin = Interrupted()
+        spawned.append(proc)
+        return proc
+    monkeypatch.setattr(pr.subprocess, "Popen", popen)
+    with pytest.raises(KeyboardInterrupt):
+        pr.ProcessTreeRunner._run_process([sys.executable, "-c", "import time; time.sleep(60)"], stdin_data="prompt")
+    try:
+        assert _wait(lambda: spawned[0].poll() is not None), "CLI is still running after the interrupted stdin write"
+        assert spawned[0].pid not in pr.active_processes()
+    finally:
+        if spawned[0].poll() is None:
+            spawned[0].kill()
+            spawned[0].wait()
+
+
+@posix_only
+def test_termination_handlers_leave_an_application_handler_alone(monkeypatch):
+    sentinel = lambda signum, frame: None
+    monkeypatch.setattr(pr.signal, "getsignal", lambda sig: sentinel)
+    installed = []
+    monkeypatch.setattr(pr.signal, "signal", lambda sig, h: installed.append(sig))
+    assert pr.install_termination_handlers() is False and installed == []
+    monkeypatch.setattr(pr.signal, "getsignal", lambda sig: pr.signal.SIG_DFL)
+    assert pr.install_termination_handlers() is True
+    assert set(installed) == {pr.signal.SIGTERM, pr.signal.SIGHUP}
+
+
+def test_termination_handlers_are_not_installed_off_windows_main_thread(monkeypatch):
+    calls = []
+    monkeypatch.setattr(pr.signal, "signal", lambda sig, h: calls.append(sig))
+    monkeypatch.setattr(pr.os, "name", "nt")
+    assert pr.install_termination_handlers() is False
+    monkeypatch.setattr(pr.os, "name", "posix")
+    result = []
+    t = pr.threading.Thread(target=lambda: result.append(pr.install_termination_handlers()))
+    t.start()
+    t.join()
+    assert result == [False] and calls == []
 
 
 def test_group_kill_never_signals_the_directors_own_group(monkeypatch):
@@ -167,7 +232,7 @@ def test_group_kill_never_signals_the_directors_own_group(monkeypatch):
     assert sent == []
     monkeypatch.setattr(pr.os, "getpgid", lambda pid: pid, raising=False)          # a session leader of its own
     pr.ProcessTreeRunner._kill_posix_group(321)
-    assert sent == [(321, signal.SIGKILL)]
+    assert sent == [(321, getattr(signal, "SIGKILL", 9))]
 
 
 def test_group_kill_ignores_a_process_that_is_already_gone(monkeypatch):
