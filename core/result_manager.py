@@ -14,6 +14,7 @@ import hashlib
 import shutil
 import subprocess
 import threading
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
@@ -44,11 +45,39 @@ def _git(args: List[str], cwd: str) -> Tuple[int, str, str]:
     return r.returncode, r.stdout, r.stderr
 
 
-def _project_key(path: str) -> str:
+def nfc(text: str) -> str:
+    """Unicode NFC. macOS file systems are normalization-insensitive and Finder / osascript hand back decomposed (NFD)
+    Hangul while a browser or IME sends composed (NFC): the same file or folder then compares unequal as a string."""
+    return unicodedata.normalize("NFC", text)
+
+
+def canonical_path_key(path: str) -> str:
+    """Identity of a folder for per-project locks and matching: resolved, NFC, case-folded (macOS and Windows are
+    case-insensitive; folding on a case-sensitive file system only makes the lock stricter)."""
     try:
-        return str(Path(path).resolve()).lower()
+        return nfc(str(Path(path).resolve())).lower()
     except Exception:
-        return str(path).lower()
+        return nfc(str(path)).lower()
+
+
+def is_same_or_inside(path, root) -> bool:
+    """True when `path` is `root` or lies inside it, judged by the file system's own identity (inode), so a different
+    spelling of the same folder (letter case on macOS/Windows, NFC vs NFD Hangul) cannot slip past a guard."""
+    try:
+        root_stat = os.stat(root)
+        cur = Path(path)
+        for candidate in (cur, *cur.parents):
+            try:
+                if os.path.samestat(os.stat(candidate), root_stat):
+                    return True
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return False
+
+
+_project_key = canonical_path_key
 
 
 class ResultManager:
@@ -329,9 +358,23 @@ class ResultManager:
     def _open(path: str) -> Dict[str, Any]:
         argv = ["explorer.exe", path] if os.name == "nt" else (["open", path] if sys.platform == "darwin" else ["xdg-open", path])
         try:
-            subprocess.Popen(argv)                                   # argv, shell=False
+            proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)   # argv, shell=False
         except OSError as exc:
             return {"status": "refused", "reason": f"file manager unavailable: {exc}"}
+        if proc is None:
+            return {"status": "ok", "path": path}
+        if sys.platform == "darwin" and os.name != "nt":
+            # macOS `open` returns at once and its exit code says whether Finder could open the folder.
+            try:
+                _, err = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                threading.Thread(target=proc.wait, daemon=True).start()
+                return {"status": "ok", "path": path}
+            if proc.returncode:
+                return {"status": "refused", "reason": f"file manager failed: {(err or b'').decode('utf-8', 'replace').strip()[:200]}"}
+        else:
+            # explorer.exe exits non-zero on success; reap the child so it does not linger as a zombie on POSIX.
+            threading.Thread(target=proc.wait, daemon=True).start()
         return {"status": "ok", "path": path}
 
     # ------------------------------------------------------------------ preconditions + manifest
@@ -596,7 +639,7 @@ class ResultManager:
                 for rec in out.split("\0"):
                     if "\t" in rec:
                         meta, rel = rec.split("\t", 1)
-                        origin_blobs[rel.replace("\\", "/")] = meta.split()[2]
+                        origin_blobs[nfc(rel.replace("\\", "/"))] = meta.split()[2]
         rc1, tracked, _ = _git(["ls-files", "-z"], str(wt_root))
         rc2, others, _ = _git(["ls-files", "--others", "--exclude-standard", "-z"], str(wt_root))
         if rc1 or rc2:
@@ -620,7 +663,7 @@ class ResultManager:
         manifest, unchanged = [], 0
         for rel in candidates:
             src, dst = wt_root / rel, proj_root / rel
-            src_blob, dst_blob, origin_blob = src_ids.get(rel), dst_ids.get(rel), origin_blobs.get(rel)
+            src_blob, dst_blob, origin_blob = src_ids.get(rel), dst_ids.get(rel), origin_blobs.get(nfc(rel))
             if dst_blob is not None:
                 if dst_blob == src_blob or src_blob == origin_blob:
                     unchanged += 1; continue                 # same already, or the AIs left it alone (user's version stays)
@@ -633,7 +676,7 @@ class ResultManager:
                 kind = "A"
             data = src.read_bytes()
             manifest.append({"path": rel, "type": kind, "source": str(src), "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
-        present = set(candidates)
+        present = {nfc(rel) for rel in candidates}
         deleted = [rel for rel in origin_blobs if rel not in present and (proj_root / rel).exists()
                    and not SafetyPolicy.is_control_plane_path(rel)]
         return {"ok": True, "blocks": [], "manifest": manifest, "conflicts": conflicts, "deleted": deleted,

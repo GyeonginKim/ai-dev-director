@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from agents.antigravity_builder import AntigravityBuilder
 from core.bootstrap import prepare_project
@@ -10,6 +11,22 @@ from core.research_runner import TriadResearchRunner, ResearchProviderCallError
 from core.safety import SafetyPolicy
 from core.autopilot import required_output_path as autopilot_output
 from schemas.builder_result import BuilderResultSchema
+
+
+def portable_rel(root: Path, path: Path) -> str:
+    """Repo-relative POSIX path of a worktree file, spelled in NFC when that names the very same file.
+    macOS lists Hangul names as stored (often NFD) while the ORDER, the model and git speak NFC; a name that only
+    differs by normalization would otherwise miss `required_outputs`, the ORDER text and the duplicate check.
+    The identity test keeps Linux honest: a genuinely distinct NFD-named file is left as it is."""
+    rel = path.relative_to(root).as_posix()
+    composed = unicodedata.normalize('NFC', rel)
+    if composed != rel:
+        try:
+            if os.path.samefile(root / composed, path):
+                return composed
+        except OSError:
+            pass
+    return rel
 
 
 class ProposalBuilder(AntigravityBuilder):
@@ -102,7 +119,7 @@ class ProposalBuilder(AntigravityBuilder):
         for path in candidates:
             if not path.is_file() or path.is_symlink():
                 continue
-            rel = path.relative_to(root).as_posix()
+            rel = portable_rel(root, path)
             if any(p.startswith('.') or p in {'node_modules', '__pycache__', 'data'} for p in Path(rel).parts):
                 continue
             allowed, _ = SafetyPolicy.check_pre_tool_file_write(rel, str(root), order.allowed_paths, order.protected_paths)
@@ -119,7 +136,7 @@ class ProposalBuilder(AntigravityBuilder):
         # file a milestone had to edit), ranked: required outputs, then files the ORDER/repair notes name, then the
         # rest smallest first. An oversized prompt is its own failure (empty responses, 600 s timeouts), so what does
         # not fit is listed by path only and the Builder is told not to rewrite it.
-        order_text = '\n'.join([order.goal, order.context or '', *order.acceptance_criteria])
+        order_text = unicodedata.normalize('NFC', '\n'.join([order.goal, order.context or '', *order.acceptance_criteria]))
         wanted = {p for p in (autopilot_output(r) for r in order.required_outputs) if p}
 
         def rank(item):
@@ -224,9 +241,9 @@ class ProposalBuilder(AntigravityBuilder):
                 raise ValueError('Proposed path denied: ' + reason)
         for item in files:
             rel, content = item.get('path'), item.get('content')
-            if not isinstance(rel, str) or not isinstance(content, str) or len(content) > 300_000 or rel.casefold() in seen:
+            if not isinstance(rel, str) or not isinstance(content, str) or len(content) > 300_000 or unicodedata.normalize('NFC', rel).casefold() in seen:
                 raise ValueError('Invalid/duplicate proposed file')
-            seen.add(rel.casefold())
+            seen.add(unicodedata.normalize('NFC', rel).casefold())
             allowed(rel)
             new_contents[rel] = content
         for edit in edits:
