@@ -23,7 +23,7 @@ from core.safety import SafetyPolicy
 from core.db_path import get_db_path, SOURCE_ROOT
 from schemas.order import OrderSchema
 from director import load_config
-from core.result_manager import ResultManager
+from core.result_manager import ResultManager, canonical_path_key, is_same_or_inside
 from core import autopilot
 from core.mission import MissionRunner, MissionStore, missions_to_resume, latest_deliverable
 import dashboard_i18n as I18N
@@ -94,9 +94,11 @@ class DashboardAlreadyRunning(RuntimeError):
 
 
 class DashboardServer(ThreadingHTTPServer):
-    """Single-instance server: no SO_REUSEADDR (Windows would otherwise allow a duplicate LISTEN),
-    SO_EXCLUSIVEADDRUSE where available, and a clear error when the port is taken."""
-    allow_reuse_address = False
+    """Single-instance server: no SO_REUSEADDR on Windows (it would allow a duplicate LISTEN there),
+    SO_EXCLUSIVEADDRUSE where available, and a clear error when the port is taken. On POSIX (macOS, Linux)
+    SO_REUSEADDR never permits a second LISTEN on a live port, and without it a restart within about a minute
+    of stopping fails with 'Address already in use' because the closed connections sit in TIME_WAIT."""
+    allow_reuse_address = os.name == "posix"
     daemon_threads = True
 
     def server_bind(self):
@@ -149,11 +151,7 @@ def _ensure_schema():
     ProviderManager()
 
 
-def _project_key(path: str) -> str:
-    try:
-        return str(Path(path).resolve()).lower()
-    except Exception:
-        return str(path).lower()
+_project_key = canonical_path_key      # NFC + case-folded + resolved: one folder, one key on every OS
 
 
 def validate_project_path(path: str):
@@ -169,8 +167,7 @@ def validate_project_path(path: str):
         return False, f"not a directory: {p}"
     if not (p / ".git").exists():
         return False, f"not a git repository: {p}"
-    root = DIRECTOR_ROOT.resolve()
-    if p == root or root in p.parents:
+    if is_same_or_inside(p, DIRECTOR_ROOT):
         return False, "the AI DEV DIRECTOR repository itself cannot be selected as a chat target"
     return True, str(p)
 

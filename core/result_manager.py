@@ -13,7 +13,9 @@ import json
 import hashlib
 import shutil
 import subprocess
+import tempfile
 import threading
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
@@ -44,11 +46,44 @@ def _git(args: List[str], cwd: str) -> Tuple[int, str, str]:
     return r.returncode, r.stdout, r.stderr
 
 
-def _project_key(path: str) -> str:
+def canonical_path_key(path: str) -> str:
+    """Identity of a folder for per-project locks and matching: resolved and case-folded, and spelled in NFC only
+    when the file system itself says the NFC spelling is this very folder. macOS file systems ignore normalization
+    and Finder / osascript hand back decomposed (NFD) Hangul while a browser or IME sends composed (NFC), so one
+    folder has two spellings there. On a normalization-sensitive file system (Linux) NFC and NFD are two different
+    folders and keep two keys."""
     try:
-        return str(Path(path).resolve()).lower()
+        resolved = str(Path(path).resolve())
     except Exception:
         return str(path).lower()
+    composed = unicodedata.normalize("NFC", resolved)
+    if composed != resolved:
+        try:
+            if os.path.samestat(os.stat(resolved), os.stat(composed)):
+                resolved = composed
+        except OSError:
+            pass
+    return resolved.lower()
+
+
+def is_same_or_inside(path, root) -> bool:
+    """True when `path` is `root` or lies inside it, judged by the file system's own identity (inode), so a different
+    spelling of the same folder (letter case on macOS/Windows, NFC vs NFD Hangul) cannot slip past a guard."""
+    try:
+        root_stat = os.stat(root)
+        cur = Path(path)
+        for candidate in (cur, *cur.parents):
+            try:
+                if os.path.samestat(os.stat(candidate), root_stat):
+                    return True
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return False
+
+
+_project_key = canonical_path_key
 
 
 class ResultManager:
@@ -328,10 +363,27 @@ class ResultManager:
     @staticmethod
     def _open(path: str) -> Dict[str, Any]:
         argv = ["explorer.exe", path] if os.name == "nt" else (["open", path] if sys.platform == "darwin" else ["xdg-open", path])
-        try:
-            subprocess.Popen(argv)                                   # argv, shell=False
-        except OSError as exc:
-            return {"status": "refused", "reason": f"file manager unavailable: {exc}"}
+        # stderr goes to a file, never a pipe: a chatty opener must not block on a pipe nobody drains.
+        with tempfile.TemporaryFile() as err:
+            try:
+                proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=err)   # argv, shell=False
+            except OSError as exc:
+                return {"status": "refused", "reason": f"file manager unavailable: {exc}"}
+            if proc is None:
+                return {"status": "ok", "path": path}
+            if sys.platform == "darwin" and os.name != "nt":
+                # macOS `open` returns at once and its exit code says whether Finder could open the folder.
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    threading.Thread(target=proc.wait, daemon=True).start()
+                    return {"status": "ok", "path": path}
+                if proc.returncode:
+                    err.seek(0)
+                    return {"status": "refused", "reason": f"file manager failed: {err.read().decode('utf-8', 'replace').strip()[:200]}"}
+                return {"status": "ok", "path": path}
+        # explorer.exe exits non-zero on success; reap the child so it does not linger as a zombie on POSIX.
+        threading.Thread(target=proc.wait, daemon=True).start()
         return {"status": "ok", "path": path}
 
     # ------------------------------------------------------------------ preconditions + manifest

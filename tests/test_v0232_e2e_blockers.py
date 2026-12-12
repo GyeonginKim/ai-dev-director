@@ -214,7 +214,7 @@ def test_e_dashboard_single_instance(isolate_provider_db):
         assert first.socket.getsockname() == ("127.0.0.1", port)
         with socket.create_connection(("127.0.0.1", port), timeout=3):
             pass
-        assert DashboardServer.allow_reuse_address is False
+        assert DashboardServer.allow_reuse_address is (os.name == 'posix')
     finally:
         first.shutdown(); first.server_close()
 
