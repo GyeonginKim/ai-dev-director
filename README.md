@@ -106,7 +106,17 @@ claude auth status
 
 시작 스크립트가 출력한 연결 주소로 처음 한 번 접속하세요. 시작·종료 스크립트는 `.venv/bin/python`을 우선 사용합니다.
 종료할 때는 `./stop-companion.sh`를 실행하세요. 다른 Python을 사용하려면 두 스크립트에 같은 `PYTHON` 경로를 지정하세요.
-기동 오류는 `data/companion.err`에서 확인할 수 있습니다.
+`.venv`가 없고 시스템 `python3`에 `psutil`이 없으면 설치 안내를 출력하고 멈춥니다. 위의 `venv` 두 줄을 먼저 실행하세요.
+`sh`·`bash`·`zsh` 어디서 실행해도 같고, 다른 폴더나 심볼릭 링크로 실행해도 저장소 루트를 기준으로 동작합니다.
+
+- 기동 오류는 `data/companion.err`(로그는 `data/companion.log`)에서 확인할 수 있고, 실패 메시지에도 마지막 줄이 함께 나옵니다.
+  이전 실행의 기록은 `*.log.1`·`*.err.1`로 한 번 남습니다.
+- 같은 PC에서 다른 체크아웃이 이미 포트를 쓰고 있으면 시작을 거부하고 알려 줍니다(그 프로세스는 건드리지 않습니다).
+  이때는 `AI_DEV_COMPANION_PORT=18081 ./start-companion.sh` 처럼 시작할 때 지정하면 `companion.json` 의 포트 대신 그 포트를 씁니다(종료에는 필요 없습니다).
+- 종료는 기록된 PID가 이 체크아웃의 `companion_server.py`일 때만 보냅니다(`SIGTERM`, 10초 안에 안 끝나면 강제 종료).
+  다른 프로그램이 같은 PID를 쓰고 있으면 건드리지 않고 기록만 지웁니다.
+- 폴더 선택 창은 macOS 시스템 대화상자(`osascript`)입니다. GUI 세션이 없는 SSH 등에서는 창을 열 수 없다는 오류를 돌려주며,
+  그때는 콘솔에 경로를 직접 입력하세요. 경로는 대소문자나 `~`로 입력해도 `ai-dev-director` 폴더와 홈 폴더 보호가 똑같이 적용됩니다.
 
 기본 역할은 HEAD=Claude, BUILDER=Codex, REVIEWER=Claude 입니다. 콘솔의 역할 버튼이나 `config.yaml` 로 바꿀 수 있습니다.
 Claude를 역할 배정과 장애 조치에서 제외하려면 `config.yaml`에 `claude: {enabled: false}`를 지정하고 HEAD·BUILDER·REVIEWER를 사용 가능한 공급자로 설정하세요.

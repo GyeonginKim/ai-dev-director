@@ -13,8 +13,11 @@ SUFFIXES = {'.py', '.pyi', '.md', '.txt', '.toml', '.yaml', '.yml', '.json', '.j
             '.mq5', '.mqh', '.mq4', '.set'}
 
 def git(root, *args, env=None):
-    p = subprocess.run(['git', *args], cwd=str(root), env=env, input='', capture_output=True,
-                       text=True, encoding='utf-8', errors='replace', timeout=30)
+    try:
+        p = subprocess.run(['git', *args], cwd=str(root), env=env, input='', capture_output=True,
+                           text=True, encoding='utf-8', errors='replace', timeout=30)
+    except FileNotFoundError:
+        raise ValueError('git을 찾을 수 없습니다. git을 설치한 뒤 다시 시도해 주세요 (macOS: xcode-select --install).') from None
     if p.returncode: raise ValueError(p.stderr.strip())
     return p.stdout.strip()
 
@@ -24,12 +27,21 @@ def identity():
                GIT_COMMITTER_NAME='AI DEV Bootstrap', GIT_COMMITTER_EMAIL='bootstrap@localhost')
     return env
 
+def _same(a, b):
+    # macOS (APFS) and Windows paths are case-insensitive: '/users/me/Project' and '/Users/me/project' are the same
+    # folder but never compare equal as strings, and resolve() does not normalise the case. Ask the filesystem.
+    try: return os.path.samefile(a, b)
+    except OSError: return False
+
+def _is_or_inside(path, ancestor):
+    return any(_same(candidate, ancestor) for candidate in (path, *path.parents))
+
 def prepare_project(path):
     if not str(path).strip(): raise ValueError('프로젝트 경로가 필요합니다')
-    root = Path(path).resolve()
-    if root == SOURCE_ROOT or SOURCE_ROOT in root.parents:
+    root = Path(path).expanduser().resolve()
+    if _is_or_inside(root, SOURCE_ROOT):
         raise ValueError('ai-dev-director와 그 안의 폴더는 작업 대상으로 선택할 수 없습니다. 별도의 프로젝트 폴더를 선택해 주세요.')
-    if root == Path(root.anchor) or root == Path.home() or root in SOURCE_ROOT.parents:
+    if _same(root, root.anchor) or _same(root, Path.home()) or any(_same(root, parent) for parent in SOURCE_ROOT.parents):
         raise ValueError('상위 폴더 전체는 선택할 수 없습니다. 그 안에서 실제 프로젝트 폴더를 선택해 주세요.')
     root.mkdir(parents=True, exist_ok=True)
     if not (root / '.git').exists(): git(root, 'init')
